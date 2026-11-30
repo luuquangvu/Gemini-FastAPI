@@ -26,12 +26,13 @@ type ModelSpec = str | AvailableModel | None
 class GeminiClientWrapper(GeminiClient):
     """Gemini client with helper methods."""
 
-    def __init__(self, client_id: str, **kwargs):
+    def __init__(self, client_id: str, cookies: str | None, **kwargs):
         """Initialize client wrapper with client ID and custom configuration options."""
         self._cfg_impersonate: str | None = kwargs.pop("impersonate", None)
-        super().__init__(**kwargs)
+        super().__init__(cookies=cookies or None, **kwargs)
         self.id = client_id
         self._initialized = False
+        self._signed_out_warned = False
         # Chat id of the last conversation this client opened, its kind unverified. Google closes
         # an ephemeral window as soon as another conversation is created, so for those chats this
         # is the only cid still continuable. In memory and cleared on every (re)initialization:
@@ -49,6 +50,9 @@ class GeminiClientWrapper(GeminiClient):
             "auto_close": config.auto_close,
             "close_delay": config.close_delay,
             "verbose": config.verbose,
+            # A full Cookie header makes Gemini answer in the account's language, and the
+            # library then names models after what Gemini calls them: "gemini-自动".
+            "language": "en",
         }
         if self._cfg_impersonate is not None:
             init_kwargs["impersonate"] = self._cfg_impersonate
@@ -56,10 +60,21 @@ class GeminiClientWrapper(GeminiClient):
             await super().init(**init_kwargs)
             self._initialized = True
             self.latest_chat_cid = None
+            self._warn_if_guest()
         except Exception:
             self._initialized = False
             logger.exception(f"Failed to initialize GeminiClient {self.id}")
             raise
+
+    def _warn_if_guest(self) -> None:
+        """Warn once that Google no longer accepts this client's cookies."""
+        if not self.is_guest() or self._signed_out_warned:
+            return
+        self._signed_out_warned = True
+        logger.warning(
+            f"GeminiClient {self.id}: Google no longer accepts its cookies; serving as a "
+            "guest, without history, uploads or model choice."
+        )
 
     def running(self) -> bool:
         """Return whether the underlying client is currently running."""

@@ -76,6 +76,7 @@ from app.utils.helper import (
     STRICT_SCHEMA_ADHERENCE_PROMPT,
     STRUCTURED_JSON_WRAP_HINT,
     StructuredOutputValidationError,
+    ToolCallValidationError,
     append_tool_hint_to_last_user_message,
     build_image_generation_instruction,
     build_tool_prompt,
@@ -343,7 +344,7 @@ def _persist_conversation(
     client: GeminiClientWrapper,
     metadata: list[str | None],
     messages: list[AppMessage],
-    storage_output: str | None,
+    storage_output: str | list[AppContentItem] | None,
     tool_calls: list[AppToolCall] | None,
 ) -> str | None:
     """Unified logic to save conversation history to LMDB."""
@@ -755,12 +756,8 @@ def _convert_responses_to_app_messages(
                 )
             )
         elif isinstance(item, ImageGenerationCall):
-            messages.append(
-                AppMessage(
-                    role="assistant",
-                    content=item.result or None,
-                )
-            )
+            # The reply text already links the image; its base64 is no use to the model as text.
+            continue
 
         else:
             if hasattr(item, "role"):
@@ -1189,11 +1186,17 @@ async def _send_with_internal_fallback(
     current_input: str,
     files: list[Any],
     full_prepared_messages: list[AppMessage],
+    prepared_messages: list[AppMessage],
     stored_conversation: ConversationInStore | None,
     tmp_dir: Path,
     stream: bool,
     temporary: bool,
-) -> tuple[AsyncGenerator[ModelOutput] | ModelOutput, ChatSession, GeminiClientWrapper]:
+) -> tuple[
+    AsyncGenerator[ModelOutput] | ModelOutput,
+    ChatSession,
+    GeminiClientWrapper,
+    list[AppMessage],
+]:
     """Send the request, replaying the full history in a fresh chat if reused metadata is dead.
 
     Streaming is recovered as well as non-streaming: the first chunk is pulled here, which is
@@ -1204,7 +1207,7 @@ async def _send_with_internal_fallback(
         output = await _send_and_await_first_chunk(
             session, current_input, files=files, stream=stream, temporary=temporary
         )
-        return output, session, client
+        return output, session, client, prepared_messages
     except ModelInvalidError:
         if stored_conversation is None:
             raise
@@ -1240,7 +1243,7 @@ async def _send_with_internal_fallback(
             stream=stream,
             temporary=temporary,
         )
-        return output, fallback_session, fallback_client
+        return output, fallback_session, fallback_client, full_prepared_messages
 
 
 class StreamingOutputFilter:
@@ -1401,6 +1404,8 @@ def _create_real_streaming_response(
     base_url: str,
     structured_requirement: StructuredOutputRequirement | None = None,
     tool_choice: Any = None,
+    tools: Sequence[Any] | None = None,
+    prepared: list[AppMessage] | None = None,
 ) -> StreamingResponse:
     """Create a real-time streaming response for Chat Completions.
 
@@ -1436,13 +1441,14 @@ def _create_real_streaming_response(
             await asyncio.gather(*media_tasks, return_exceptions=True)
             media_tasks.clear()
 
-        def make_chunk(delta_content: dict) -> str:
+        def make_chunk(delta_content: dict, **fields: Any) -> str:
             data = {
                 "id": completion_id,
                 "object": "chat.completion.chunk",
                 "created": created_time,
                 "model": model_name,
                 "choices": [{"index": 0, **delta_content}],
+                **fields,
             }
             return f"data: {orjson.dumps(data).decode('utf-8')}\n\n"
 
@@ -1526,12 +1532,18 @@ def _create_real_streaming_response(
                     normalize_llm_text(full_thoughts or ""),
                     normalize_llm_text(full_text or ""),
                     structured_requirement,
+                    tools,
+                    tool_choice,
                 )
             except StructuredOutputValidationError as exc:
                 await discard_media_tasks()
                 yield _sse_error(
                     str(exc), "invalid_model_output", "response_format", "schema_validation_failed"
                 )
+                return
+            except ToolCallValidationError as exc:
+                await discard_media_tasks()
+                yield _sse_error(str(exc), "invalid_model_output", "tools", "invalid_tool_call")
                 return
             # No `has_images` escape hatch here: Chat Completions has no image-generation tool,
             # so an image Gemini volunteers on its own cannot stand in for a function call
@@ -1655,7 +1667,10 @@ def _create_real_streaming_response(
                     )
 
             p_tok, c_tok, t_tok, r_tok = calculate_usage(
-                messages, storage_output, detected_tool_calls, full_thoughts
+                prepared if prepared is not None else messages,
+                storage_output,
+                detected_tool_calls,
+                full_thoughts,
             )
             usage = CompletionUsage(
                 prompt_tokens=p_tok,
@@ -1673,11 +1688,8 @@ def _create_real_streaming_response(
                 detected_tool_calls,
             )
             yield make_chunk(
-                {
-                    "delta": {},
-                    "finish_reason": "tool_calls" if detected_tool_calls else "stop",
-                    "usage": dump_model(usage),
-                }
+                {"delta": {}, "finish_reason": "tool_calls" if detected_tool_calls else "stop"},
+                usage=dump_model(usage),
             )
             yield "data: [DONE]\n\n"
         finally:
@@ -1700,6 +1712,7 @@ def _create_responses_real_streaming_response(
     base_url: str,
     structured_requirement: StructuredOutputRequirement | None = None,
     has_image_tool: bool = False,
+    prepared: list[AppMessage] | None = None,
 ) -> StreamingResponse:
     """Create a real-time streaming response for the Responses API.
 
@@ -2133,6 +2146,8 @@ def _create_responses_real_streaming_response(
                     normalize_llm_text(full_thoughts or ""),
                     normalize_llm_text(full_text or ""),
                     structured_requirement,
+                    request.tools or (),
+                    request.tool_choice,
                 )
             except StructuredOutputValidationError as exc:
                 await discard_media_tasks()
@@ -2146,6 +2161,22 @@ def _create_responses_real_streaming_response(
                             "type": "invalid_model_output",
                             "param": "text.format",
                             "code": "schema_validation_failed",
+                        },
+                    },
+                )
+                return
+            except ToolCallValidationError as exc:
+                await discard_media_tasks()
+                yield make_event(
+                    "error",
+                    {
+                        **base_event,
+                        "type": "error",
+                        "error": {
+                            "message": str(exc),
+                            "type": "invalid_model_output",
+                            "param": "tools",
+                            "code": "invalid_tool_call",
                         },
                     },
                 )
@@ -2513,7 +2544,10 @@ def _create_responses_real_streaming_response(
                 )
 
             p_tok, c_tok, t_tok, r_tok = calculate_usage(
-                messages, storage_output, detected_tool_calls, full_thoughts
+                prepared if prepared is not None else messages,
+                storage_output,
+                detected_tool_calls,
+                full_thoughts,
             )
             usage = ResponseUsage(
                 input_tokens=p_tok,
@@ -2615,6 +2649,7 @@ async def create_chat_completion(
         db, pool, resolved_model, msgs, temporary=use_temporary, require_account=needs_upload
     )
 
+    sent_prepared = msgs
     if session:
         if not remain:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No new messages.")
@@ -2626,7 +2661,8 @@ async def create_chat_completion(
             extra_instr,
             False,
         )
-        m_input, files = await GeminiClientWrapper.process_conversation(input_msgs, tmp_dir)
+        sent_prepared = input_msgs
+        to_send = input_msgs
 
         logger.debug(
             f"Reused session {reprlib.repr(session.metadata)} - "
@@ -2636,12 +2672,20 @@ async def create_chat_completion(
         try:
             client = await pool.acquire(require_account=needs_upload)
             session = client.start_chat(model=client.usable_model(resolved_model))
-            m_input, files = await GeminiClientWrapper.process_conversation(msgs, tmp_dir)
         except Exception as e:
             logger.error(f"Error in preparing conversation: {e}")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
             ) from e
+        to_send = msgs
+
+    try:
+        m_input, files = await GeminiClientWrapper.process_conversation(to_send, tmp_dir)
+    except ValueError as exc:  # an attachment the server refuses, or data it cannot read
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error(f"Error in preparing conversation: {exc}")
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     completion_id = f"chatcmpl-{uuid.uuid4()}"
     created_time = int(datetime.now(tz=UTC).timestamp())
@@ -2656,7 +2700,7 @@ async def create_chat_completion(
         logger.debug(
             f"Client ID: {client.id}, Input length: {len(m_input)}, files count: {len(files)}"
         )
-        resp_or_stream, session, client = await _send_with_internal_fallback(
+        resp_or_stream, session, client, prepared_used = await _send_with_internal_fallback(
             pool=pool,
             db=db,
             resolved_model=resolved_model,
@@ -2665,6 +2709,7 @@ async def create_chat_completion(
             current_input=m_input,
             files=files,
             full_prepared_messages=msgs,
+            prepared_messages=sent_prepared,
             stored_conversation=stored_conv,
             tmp_dir=tmp_dir,
             stream=bool(request.stream),
@@ -2693,6 +2738,8 @@ async def create_chat_completion(
             base_url,
             structured_requirement,
             request.tool_choice,
+            request.tools or (),
+            prepared=prepared_used,
         )
 
     if not isinstance(resp_or_stream, ModelOutput):
@@ -2706,8 +2753,10 @@ async def create_chat_completion(
             normalize_llm_text(resp_or_stream.thoughts or ""),
             normalize_llm_text(resp_or_stream.text or ""),
             structured_requirement,
+            request.tools or (),
+            request.tool_choice,
         )
-    except StructuredOutputValidationError as exc:
+    except (StructuredOutputValidationError, ToolCallValidationError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
     images = resp_or_stream.images or []
@@ -2810,7 +2859,9 @@ async def create_chat_completion(
         visible_output += media_markdown
         storage_output += media_markdown
 
-    p_tok, c_tok, t_tok, r_tok = calculate_usage(app_messages, storage_output, tool_calls, thoughts)
+    p_tok, c_tok, t_tok, r_tok = calculate_usage(
+        prepared_used, storage_output, tool_calls, thoughts
+    )
     usage = {
         "prompt_tokens": p_tok,
         "completion_tokens": c_tok,
@@ -2849,6 +2900,14 @@ async def create_response(
     """Handle OpenAI-compatible Responses API requests."""
     base_url = str(raw_request.base_url)
     _log_ignored_openai_options(request)
+    for field in ("previous_response_id", "conversation"):
+        if getattr(request, field) is not None:
+            # Answering without the turns the client left out would look like a model that forgot.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{field} is not supported; send the earlier turns, including each "
+                "response's output items, in input instead.",
+            )
     if input_error := _validate_responses_input(request.input):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=input_error)
     base_messages = _convert_responses_to_app_messages(request.input)
@@ -2915,6 +2974,8 @@ async def create_response(
     session, client, remain, stored_conv = await _find_reusable_session(
         db, pool, resolved_model, messages, temporary=use_temporary, require_account=needs_upload
     )
+    sent_prepared = messages
+    to_send = messages
     if session:
         msgs = _prepare_messages_for_model(
             remain,
@@ -2923,9 +2984,10 @@ async def create_response(
             None,
             False,
         )
+        sent_prepared = msgs
+        to_send = msgs
         if not msgs:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No new messages.")
-        m_input, files = await GeminiClientWrapper.process_conversation(msgs, tmp_dir)
         logger.debug(
             f"Reused session {reprlib.repr(session.metadata)} - "
             f"sending {len(msgs)} prepared messages."
@@ -2934,12 +2996,20 @@ async def create_response(
         try:
             client = await pool.acquire(require_account=needs_upload)
             session = client.start_chat(model=client.usable_model(resolved_model))
-            m_input, files = await GeminiClientWrapper.process_conversation(messages, tmp_dir)
         except Exception as e:
             logger.error(f"Error in preparing conversation: {e}")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
             ) from e
+        to_send = messages
+
+    try:
+        m_input, files = await GeminiClientWrapper.process_conversation(to_send, tmp_dir)
+    except ValueError as exc:  # an attachment the server refuses, or data it cannot read
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error(f"Error in preparing conversation: {exc}")
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     response_id = f"resp_{uuid.uuid4().hex}"
     created_time = int(datetime.now(tz=UTC).timestamp())
@@ -2954,7 +3024,7 @@ async def create_response(
         logger.debug(
             f"Client ID: {client.id}, Input length: {len(m_input)}, files count: {len(files)}"
         )
-        resp_or_stream, session, client = await _send_with_internal_fallback(
+        resp_or_stream, session, client, prepared_used = await _send_with_internal_fallback(
             pool=pool,
             db=db,
             resolved_model=resolved_model,
@@ -2963,6 +3033,7 @@ async def create_response(
             current_input=m_input,
             files=files,
             full_prepared_messages=messages,
+            prepared_messages=sent_prepared,
             stored_conversation=stored_conv,
             tmp_dir=tmp_dir,
             stream=bool(request.stream),
@@ -2992,6 +3063,7 @@ async def create_response(
             base_url,
             structured_requirement,
             bool(image_tools),
+            prepared=prepared_used,
         )
 
     if not isinstance(resp_or_stream, ModelOutput):
@@ -3005,8 +3077,10 @@ async def create_response(
             normalize_llm_text(resp_or_stream.thoughts or ""),
             normalize_llm_text(resp_or_stream.text or ""),
             structured_requirement,
+            request.tools or (),
+            request.tool_choice,
         )
-    except StructuredOutputValidationError as exc:
+    except (StructuredOutputValidationError, ToolCallValidationError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     images = resp_or_stream.images or []
     if choice_error := _tool_choice_failure(
@@ -3122,7 +3196,9 @@ async def create_response(
     if not contents:
         contents.append(ResponseOutputText(type="output_text", text=""))
 
-    p_tok, c_tok, t_tok, r_tok = calculate_usage(messages, storage_output, tool_calls, thoughts)
+    p_tok, c_tok, t_tok, r_tok = calculate_usage(
+        prepared_used, storage_output, tool_calls, thoughts
+    )
     usage = ResponseUsage(
         input_tokens=p_tok,
         output_tokens=c_tok,

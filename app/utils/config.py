@@ -7,7 +7,7 @@ from typing import Any, Literal, cast, get_args
 
 from curl_cffi import BrowserTypeLiteral
 from loguru import logger
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import (
     BaseSettings,
     SettingsConfigDict,
@@ -57,14 +57,34 @@ class ServerConfig(BaseModel):
 class GeminiClientSettings(BaseModel):
     """Credential set for one Gemini client."""
 
+    # A key it does not know is most likely one of the removed `secure_1psid` and
+    # `secure_1psidts`. Ignored, it would leave the client without cookies: a guest.
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(..., description="Unique identifier for the client")
-    secure_1psid: str | None = Field(default=None, description="Gemini Secure 1PSID")
-    secure_1psidts: str | None = Field(default=None, description="Gemini Secure 1PSIDTS")
+    cookies: str | None = Field(
+        default=None,
+        description=(
+            "Cookie header of a request to gemini.google.com from a signed-in browser. "
+            "Empty or omitted runs the client as a guest"
+        ),
+    )
     proxy: str | None = Field(default=None, description="Proxy URL for this Gemini client")
     impersonate: str | None = Field(
         default=None,
         description="Browser impersonation target for curl_cffi. None uses library default",
     )
+
+    @field_validator("cookies")
+    @classmethod
+    def _signed_in_cookies(cls, value: str | None) -> str | None:
+        """Require a Cookie header that names __Secure-1PSID; blank means a guest."""
+        if value is None or not value.strip():
+            return None
+        names = {pair.partition("=")[0].strip() for pair in value.split(";")}
+        if "__Secure-1PSID" not in names:
+            raise ValueError("must be the value of a Cookie header that includes __Secure-1PSID")
+        return value
 
     @field_validator("proxy", "impersonate", mode="before")
     @classmethod
@@ -120,7 +140,7 @@ class GeminiConfig(BaseModel):
         description="Interval in seconds to refresh Gemini sessions (Not less than 60s)",
     )
     auto_close: bool = Field(
-        default=True, description="Enable auto-close for Gemini sessions after inactivity"
+        default=False, description="Enable auto-close for Gemini sessions after inactivity"
     )
     close_delay: int = Field(
         default=900, ge=30, description="Inactivity delay in seconds before auto-closing"
@@ -355,5 +375,9 @@ def initialize_config() -> Config:
 
         return config
     except ValidationError as e:
-        logger.error(f"Configuration validation failed: {e!s}")
+        # Not `str(e)`: it quotes each rejected value, and here those are cookies.
+        problems = "; ".join(
+            f"{'.'.join(map(str, err['loc']))}: {err['msg']}" for err in e.errors()
+        )
+        logger.error(f"Configuration validation failed: {problems}")
         sys.exit(1)

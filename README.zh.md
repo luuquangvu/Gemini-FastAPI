@@ -26,7 +26,7 @@
 
 - Python >= 3.14
 - 拥有网页版 Gemini 访问权限的 Google 账号 (开启 **[Gemini Apps 应用活动](https://myactivity.google.com/product/gemini)** 以获得最佳会话持久化体验)
-- 从 Gemini 网页获取的 `secure_1psid` 和 `secure_1psidts` Cookie
+- 已登录 Gemini 网页会话的 `Cookie` 请求头（必须包含 `__Secure-1PSID`）
 
 ### 安装
 
@@ -54,8 +54,8 @@ pip install -e .
 gemini:
   clients:
     - id: "client-a"
-      secure_1psid: "YOUR_SECURE_1PSID_HERE"
-      secure_1psidts: "YOUR_SECURE_1PSIDTS_HERE"
+      # 从已登录浏览器发往 gemini.google.com 的请求中复制的 Cookie 请求头
+      cookies: "__Secure-1PSID=YOUR_SECURE_1PSID_HERE; __Secure-1PSIDTS=YOUR_SECURE_1PSIDTS_HERE; SID=YOUR_SID_HERE"
       proxy: null # 可选代理 URL (null/空值则保持直连)
       impersonate: null # 可选浏览器指纹模拟 (null 则使用库的默认值)
 ```
@@ -161,8 +161,7 @@ docker run -p 8000:8000 \
   -v $(pwd)/cache:/app/cache \
   -e CONFIG_SERVER__API_KEY="your-api-key-here" \
   -e CONFIG_GEMINI__CLIENTS__0__ID="client-a" \
-  -e CONFIG_GEMINI__CLIENTS__0__SECURE_1PSID="your-secure-1psid" \
-  -e CONFIG_GEMINI__CLIENTS__0__SECURE_1PSIDTS="your-secure-1psidts" \
+  -e CONFIG_GEMINI__CLIENTS__0__COOKIES="__Secure-1PSID=your-secure-1psid; __Secure-1PSIDTS=your-secure-1psidts; SID=your-sid" \
   -e GEMINI_COOKIE_PATH="/app/cache" \
   ghcr.io/nativu5/gemini-fastapi
 ```
@@ -192,8 +191,7 @@ services:
       - CONFIG_SERVER__PORT=8000
       - CONFIG_SERVER__API_KEY=${API_KEY}
       - CONFIG_GEMINI__CLIENTS__0__ID=client-a
-      - CONFIG_GEMINI__CLIENTS__0__SECURE_1PSID=${SECURE_1PSID}
-      - CONFIG_GEMINI__CLIENTS__0__SECURE_1PSIDTS=${SECURE_1PSIDTS}
+      - CONFIG_GEMINI__CLIENTS__0__COOKIES=${COOKIES}
       - GEMINI_COOKIE_PATH=/app/cache # must match the cache volume mount above
     restart: on-failure:3 # Avoid retrying too many times
 ```
@@ -236,8 +234,7 @@ export CONFIG_SERVER__API_KEY="your-secure-api-key"
 
 # 覆盖 Client 0 的用户凭据
 export CONFIG_GEMINI__CLIENTS__0__ID="client-a"
-export CONFIG_GEMINI__CLIENTS__0__SECURE_1PSID="your-secure-1psid"
-export CONFIG_GEMINI__CLIENTS__0__SECURE_1PSIDTS="your-secure-1psidts"
+export CONFIG_GEMINI__CLIENTS__0__COOKIES="__Secure-1PSID=your-secure-1psid; __Secure-1PSIDTS=your-secure-1psidts; SID=your-sid"
 
 # 覆盖 Client 0 的代理设置
 export CONFIG_GEMINI__CLIENTS__0__PROXY="socks5://127.0.0.1:1080"
@@ -275,14 +272,15 @@ Gemini API 的兼容性限制，也不代表 Gemini 网页端的容量。通过�
 > [!WARNING]
 > **会话稳定性**：如果 Cookie 频繁过期，请使用 Firefox 提取 Cookie。较新的 Chromium 内核浏览器版本使用“设备绑定会话凭据”（Device Bound Session Credentials），虽然提高了安全性，但会使 Cookie 仅在几小时内有效且无法续期。
 
-使用 Gemini-FastAPI 需提取 Gemini 会话 Cookie：
+使用 Gemini-FastAPI 需复制已登录请求的 `Cookie` 请求头：
 
 1. 在无痕/隐私窗口打开 [Gemini](https://gemini.google.com/) 并登录
 2. 打开开发者工具（F12）
-3. 进入 **Application** → **Storage** → **Cookies**
-4. 查找并复制以下值：
-   - `__Secure-1PSID`
-   - `__Secure-1PSIDTS`
+3. 打开 **Network** 并刷新页面，选择任意发往 `gemini.google.com` 的请求
+4. 在 **Request Headers** 中复制 `Cookie` 的值——其中必须包含 `__Secure-1PSID`
+
+没有有效 Cookie 的客户端会以访客身份运行：没有历史记录、无法上传文件，也不能选择模型。
+若 Google 拒绝了某个客户端的 Cookie，该客户端会在警告后回退为访客。
 
 > [!IMPORTANT]
 > **请开启 [Gemini Apps 应用活动](https://myactivity.google.com/product/gemini)** 以确保稳定的会话持久化。

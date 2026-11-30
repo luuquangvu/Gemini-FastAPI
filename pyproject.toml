@@ -6,17 +6,17 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
   "curl-cffi>=0.16.3",
-  "fastapi>=0.162.5",
+  "fastapi>=0.165.0",
   "gemini-webapi>=2.1.1,<3",
   "httptools>=0.9.0",
   "jsonschema>=4.26.0",
   "lmdb>=3.0.0",
   "loguru>=0.7.3",
   "orjson>=3.11.9",
-  "pydantic-settings[yaml]>=2.16.2",
+  "pydantic-settings[yaml]>=2.16.3",
   "referencing>=0.37.0",
-  "regex>=2026.11.9",
-  "uvicorn>=0.54.0",
+  "regex>=2026.11.25",
+  "uvicorn>=0.55.0",
   "uvloop>=0.23.0; sys_platform != 'win32'",
 ]
 
@@ -90,4 +90,4 @@ testpaths = ["tests"]
 addopts = ["-n", "auto", "--quiet", "--timeout=60"]
 
 [tool.uv.sources]
-gemini-webapi = { git = "https://github.com/HanaokaYuzu/Gemini-API.git" }
+gemini-webapi = { git = "https://github.com/luuquangvu/Gemini-API.git", branch = "fix/nov-2026-rpc-hardening" }
