@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from loguru import logger
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.utils import g_config
@@ -96,19 +98,10 @@ class RequestBodyLimitMiddleware:
 
     async def _send_too_large(self, scope: Scope, receive: Receive, send: Send) -> None:
         detail = self._detail()
-        if str(scope.get("path", "")).startswith("/v1beta/"):
-            content: dict[str, Any] = {
-                "error": {
-                    "code": status.HTTP_413_CONTENT_TOO_LARGE,
-                    "message": detail,
-                    "status": "RESOURCE_EXHAUSTED",
-                }
-            }
-        else:
-            content = {"error": {"message": detail}}
-        response = JSONResponse(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            content=content,
+        response = error_response(
+            str(scope.get("path", "")),
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            detail,
         )
         await response(scope, receive, send)
 
@@ -167,18 +160,61 @@ def cleanup_expired_media(retention_days: int = 14, ttl_seconds: int | None = No
     return count
 
 
-def global_exception_handler(request: Request, exc: Exception):
-    """Handle uncaught exceptions and convert them into standardized JSON responses."""
-    if isinstance(exc, HTTPException):
+_OPENAI_ERROR_TYPES = {
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    429: "rate_limit_error",
+}
+
+_GRPC_STATUS = {
+    400: "INVALID_ARGUMENT",
+    401: "UNAUTHENTICATED",
+    403: "PERMISSION_DENIED",
+    404: "NOT_FOUND",
+    413: "RESOURCE_EXHAUSTED",
+    429: "RESOURCE_EXHAUSTED",
+    503: "UNAVAILABLE",
+}
+
+
+def google_error_body(status_code: int, message: str) -> dict[str, Any]:
+    """An error in the envelope of Google's API."""
+    grpc_status = _GRPC_STATUS.get(status_code, "INTERNAL")
+    return {"error": {"code": status_code, "message": message, "status": grpc_status}}
+
+
+def error_response(path: str, status_code: int, message: str) -> JSONResponse:
+    """An HTTP error in the envelope of the API that `path` belongs to."""
+    if path.startswith("/v1beta/"):
         return JSONResponse(
-            status_code=exc.status_code,
-            content={"error": {"message": exc.detail}},
+            status_code=status_code, content=google_error_body(status_code, message)
         )
 
-    return JSONResponse(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content={"error": {"message": str(exc)}},
+    error_type = _OPENAI_ERROR_TYPES.get(
+        status_code, "invalid_request_error" if status_code < 500 else "server_error"
     )
+    body = {"error": {"message": message, "type": error_type, "param": None, "code": None}}
+    return JSONResponse(status_code=status_code, content=body)
+
+
+def add_exception_handlers(app: FastAPI) -> None:
+    """Answer every error in the envelope of the API the request was made to."""
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException):
+        response = error_response(request.url.path, exc.status_code, str(exc.detail))
+        response.headers.update(exc.headers or {})  # e.g. `Allow` on a 405
+        return response
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError):
+        """A malformed request is a 400 in both APIs, not FastAPI's 422."""
+        return error_response(request.url.path, 400, f"Invalid request: {exc.errors() or exc}")
+
+    @app.exception_handler(Exception)
+    async def unhandled(request: Request, exc: Exception):
+        return error_response(request.url.path, 500, str(exc))
 
 
 def get_temp_dir():
@@ -229,15 +265,10 @@ def verify_api_key(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing token")
 
     api_key = credentials.credentials
-    if api_key != g_config.server.api_key:
+    if not hmac.compare_digest(api_key, g_config.server.api_key):
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Wrong API key")
 
     return api_key
-
-
-def add_exception_handler(app: FastAPI):
-    """Register global exception handler on the FastAPI app."""
-    app.add_exception_handler(Exception, global_exception_handler)
 
 
 def add_request_size_limit_middleware(app: FastAPI) -> None:

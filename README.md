@@ -26,7 +26,7 @@ Web-based Gemini models wrapped into an OpenAI-compatible API. Powered by [Hanao
 
 - Python >= 3.14
 - Google account with Gemini access on web (Enable **[Gemini Apps activity](https://myactivity.google.com/product/gemini)** for best conversation persistence)
-- `secure_1psid` and `secure_1psidts` cookies from Gemini web interface
+- The `Cookie` request header from a signed-in Gemini web session (it must include `__Secure-1PSID`)
 
 ### Installation
 
@@ -54,8 +54,8 @@ Edit `config/config.yaml` and provide at least one credential pair:
 gemini:
   clients:
     - id: "client-a"
-      secure_1psid: "YOUR_SECURE_1PSID_HERE"
-      secure_1psidts: "YOUR_SECURE_1PSIDTS_HERE"
+      # Cookie header copied from a signed-in browser request to gemini.google.com
+      cookies: "__Secure-1PSID=YOUR_SECURE_1PSID_HERE; __Secure-1PSIDTS=YOUR_SECURE_1PSIDTS_HERE; SID=YOUR_SID_HERE"
       proxy: null # Optional proxy URL (null/empty keeps direct connection)
       impersonate: null # Optional browser impersonation target (null uses library default)
 ```
@@ -169,8 +169,7 @@ docker run -p 8000:8000 \
   -v $(pwd)/cache:/app/cache \
   -e CONFIG_SERVER__API_KEY="your-api-key-here" \
   -e CONFIG_GEMINI__CLIENTS__0__ID="client-a" \
-  -e CONFIG_GEMINI__CLIENTS__0__SECURE_1PSID="your-secure-1psid" \
-  -e CONFIG_GEMINI__CLIENTS__0__SECURE_1PSIDTS="your-secure-1psidts" \
+  -e CONFIG_GEMINI__CLIENTS__0__COOKIES="__Secure-1PSID=your-secure-1psid; __Secure-1PSIDTS=your-secure-1psidts; SID=your-sid" \
   -e GEMINI_COOKIE_PATH="/app/cache" \
   ghcr.io/nativu5/gemini-fastapi
 ```
@@ -200,8 +199,7 @@ services:
       - CONFIG_SERVER__PORT=8000
       - CONFIG_SERVER__API_KEY=${API_KEY}
       - CONFIG_GEMINI__CLIENTS__0__ID=client-a
-      - CONFIG_GEMINI__CLIENTS__0__SECURE_1PSID=${SECURE_1PSID}
-      - CONFIG_GEMINI__CLIENTS__0__SECURE_1PSIDTS=${SECURE_1PSIDTS}
+      - CONFIG_GEMINI__CLIENTS__0__COOKIES=${COOKIES}
       - GEMINI_COOKIE_PATH=/app/cache # must match the cache volume mount above
     restart: on-failure:3 # Avoid retrying too many times
 ```
@@ -246,8 +244,7 @@ export CONFIG_SERVER__API_KEY="your-secure-api-key"
 
 # Override Gemini credentials for client 0
 export CONFIG_GEMINI__CLIENTS__0__ID="client-a"
-export CONFIG_GEMINI__CLIENTS__0__SECURE_1PSID="your-secure-1psid"
-export CONFIG_GEMINI__CLIENTS__0__SECURE_1PSIDTS="your-secure-1psidts"
+export CONFIG_GEMINI__CLIENTS__0__COOKIES="__Secure-1PSID=your-secure-1psid; __Secure-1PSIDTS=your-secure-1psidts; SID=your-sid"
 
 # Override optional proxy settings for client 0
 export CONFIG_GEMINI__CLIENTS__0__PROXY="socks5://127.0.0.1:1080"
@@ -286,14 +283,15 @@ when you update the cookie list.
 > [!WARNING]
 > **Session Stability**: If cookies expire frequently, use Firefox to extract cookies. Recent versions of Chromium-based browsers use "Device Bound Session Credentials", which improves security but causes cookies to remain valid for only a few hours and prevents them from being renewed.
 
-To use Gemini-FastAPI, you need to extract your Gemini session cookies:
+To use Gemini-FastAPI, copy the `Cookie` header of a signed-in request:
 
 1. Open [Gemini](https://gemini.google.com/) in a private/incognito browser window and sign in
 2. Open Developer Tools (F12)
-3. Navigate to **Application** → **Storage** → **Cookies**
-4. Find and copy the values for:
-   - `__Secure-1PSID`
-   - `__Secure-1PSIDTS`
+3. Open **Network** and reload; select any request to `gemini.google.com`
+4. Under **Request Headers**, copy the value of `Cookie` — it must include `__Secure-1PSID`
+
+A client without valid cookies runs as a guest: no history, no uploads and no model choice. A
+client whose cookies Google rejects falls back to guest after a warning.
 
 > [!IMPORTANT]
 > **Enable [Gemini Apps activity](https://myactivity.google.com/product/gemini)** to ensure stable conversation persistence.

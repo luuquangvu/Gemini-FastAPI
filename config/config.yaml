@@ -24,8 +24,8 @@ cors:
 gemini:
   clients:
     - id: "client-id-1" # Arbitrary client ID
-      secure_1psid: "YOUR_SECURE_1PSID_HERE" # Gemini Secure 1PSID
-      secure_1psidts: "YOUR_SECURE_1PSIDTS_HERE" # Gemini Secure 1PSIDTS
+      # Cookie header copied from a signed-in browser request to gemini.google.com
+      cookies: "__Secure-1PSID=YOUR_SECURE_1PSID_HERE; __Secure-1PSIDTS=YOUR_SECURE_1PSIDTS_HERE; SID=YOUR_SID_HERE"
       proxy: null # Optional proxy URL (null/empty means direct connection)
       impersonate: null # Optional browser impersonation target (null uses library default)
   timeout: 450 # Init timeout in seconds (Not less than 30s)

@@ -10,14 +10,13 @@ from loguru import logger
 
 from .server.chat import refresh_available_models_cache
 from .server.chat import router as chat_router
-from .server.gemini import add_gemini_exception_handlers
 from .server.gemini import router as gemini_router
 from .server.health import router as health_router
 from .server.images import router as images_router
 from .server.media import router as media_router
 from .server.middleware import (
     add_cors_middleware,
-    add_exception_handler,
+    add_exception_handlers,
     add_request_size_limit_middleware,
     cleanup_expired_media,
 )
@@ -154,8 +153,8 @@ async def lifespan(app: FastAPI):
     finally:
         cleanup_stop_event.set()
         cleanup_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await cleanup_task
+        # Also collects a failure that ended the task early, which would skip the rest.
+        await asyncio.gather(cleanup_task, return_exceptions=True)
 
         try:
             await pool.close()
@@ -176,8 +175,7 @@ def create_app() -> FastAPI:
     # registered first for its 413 to still pass back out through CORS.
     add_request_size_limit_middleware(app)
     add_cors_middleware(app)
-    add_exception_handler(app)
-    add_gemini_exception_handlers(app)
+    add_exception_handlers(app)
 
     app.include_router(health_router, tags=["Health"])
     app.include_router(chat_router, tags=["Chat"])

@@ -19,18 +19,15 @@ from __future__ import annotations
 
 import io
 import reprlib
-import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import orjson
-from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
-from fastapi.exceptions import RequestValidationError
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from gemini_webapi import ModelOutput
 from loguru import logger
-from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.models import (
     AppContentItem,
@@ -74,14 +71,15 @@ from app.server.chat import (
 )
 from app.server.middleware import (
     get_media_store_dir,
-    get_media_token,
     get_temp_dir,
     verify_gemini_api_key,
 )
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
 from app.utils.helper import (
     StructuredOutputValidationError,
+    ToolCallValidationError,
     calculate_usage,
+    dump_model,
     guess_extension_for_mime,
     normalize_llm_text,
     normalize_openapi_schema,
@@ -92,39 +90,25 @@ from app.utils.helper import (
 router = APIRouter()
 
 
-def add_gemini_exception_handlers(app: FastAPI) -> None:
-    """Register Google-style HTTP and validation errors for /v1beta routes."""
+def _inline_data_item(inline: GeminiInlineData) -> AppContentItem:
+    """An `inlineData` part as a file attached to a message."""
+    return AppContentItem(
+        type="file",
+        file_data=inline.data,
+        filename=f"inline{guess_extension_for_mime(inline.mimeType)}",
+    )
 
-    @app.exception_handler(StarletteHTTPException)
-    async def gemini_http_exception_handler(request: Request, exc: StarletteHTTPException):
-        if not request.url.path.startswith("/v1beta/"):
-            return await http_exception_handler(request, exc)
 
-        grpc_status = {
-            400: "INVALID_ARGUMENT",
-            401: "UNAUTHENTICATED",
-            403: "PERMISSION_DENIED",
-            404: "NOT_FOUND",
-            429: "RESOURCE_EXHAUSTED",
-            503: "UNAVAILABLE",
-        }.get(exc.status_code, "INTERNAL")
-        err = _to_gemini_error(exc.status_code, str(exc.detail), grpc_status)
-        return JSONResponse(status_code=exc.status_code, content=err.model_dump(mode="json"))
+def _stored_reply(text: str, images: list[GeminiInlineData]) -> str | list[AppContentItem]:
+    """A reply as it is stored, images included.
 
-    @app.exception_handler(RequestValidationError)
-    async def gemini_validation_exception_handler(request: Request, exc: RequestValidationError):
-        """Convert Gemini-route 422 validation errors into Google API error format."""
-        if request.url.path.startswith("/v1beta/"):
-            detail = str(exc.errors()) if exc.errors() else str(exc)
-            err = GeminiErrorResponse(
-                error=GeminiErrorDetail(
-                    code=400,
-                    message=f"Invalid request: {detail}",
-                    status="INVALID_ARGUMENT",
-                )
-            )
-            return JSONResponse(status_code=400, content=err.model_dump(mode="json"))
-        return await request_validation_exception_handler(request, exc)
+    This is what `_gemini_contents_to_messages` makes of it when a client sends it back, so
+    that the history still matches this chat.
+    """
+    if not images:
+        return text
+    text_items = [AppContentItem(type="text", text=text)] if text else []
+    return [*text_items, *(_inline_data_item(image) for image in images)]
 
 
 def _gemini_contents_to_messages(
@@ -150,9 +134,6 @@ def _gemini_contents_to_messages(
         if sys_texts := [p.text for p in sys_parts if p.text]:
             messages.append(AppMessage(role="system", content="\n".join(sys_texts)))
 
-    # Track the previous assistant message's tool_call IDs for functionResponse mapping
-    last_tool_call_ids: dict[str, str] = {}  # function_name → call_id
-
     for content in contents:
         role = content.role or "user"
         parts = content.parts or []
@@ -173,14 +154,7 @@ def _gemini_contents_to_messages(
                 text_fragments.append(part.text)
 
             if part.inlineData:
-                suffix = guess_extension_for_mime(part.inlineData.mimeType)
-                content_items.append(
-                    AppContentItem(
-                        type="file",
-                        file_data=part.inlineData.data,
-                        filename=f"inline{suffix}",
-                    )
-                )
+                content_items.append(_inline_data_item(part.inlineData))
 
             if part.fileData:
                 # Unreachable via the routes, which reject fileData up front; kept so a direct
@@ -191,10 +165,12 @@ def _gemini_contents_to_messages(
                 )
 
             if part.functionCall:
-                call_id = f"call_{uuid.uuid4().hex[:24]}"
                 tool_calls.append(
                     AppToolCall(
-                        id=call_id,
+                        # The native API pairs a call and its response by function name. An id
+                        # invented here must not vary between requests, or the same history
+                        # would stop matching the chat stored for it.
+                        id=f"call_{len(tool_calls)}",
                         type="function",
                         function=AppToolCallFunction(
                             name=part.functionCall.name,
@@ -206,7 +182,6 @@ def _gemini_contents_to_messages(
                         ),
                     )
                 )
-                last_tool_call_ids[part.functionCall.name] = call_id
 
             if part.functionResponse:
                 resp_content = orjson.dumps(part.functionResponse.response).decode("utf-8")
@@ -215,15 +190,7 @@ def _gemini_contents_to_messages(
         if function_responses:
             # functionResponse → tool messages regardless of original role
             for fn_name, fn_content in function_responses:
-                call_id = last_tool_call_ids.get(fn_name or "", f"call_{uuid.uuid4().hex[:24]}")
-                messages.append(
-                    AppMessage(
-                        role="tool",
-                        content=fn_content,
-                        name=fn_name,
-                        tool_call_id=call_id,
-                    )
-                )
+                messages.append(AppMessage(role="tool", content=fn_content, name=fn_name))
             if text_fragments and internal_role != "tool":
                 messages.append(AppMessage(role=internal_role, content="\n".join(text_fragments)))
         elif tool_calls:
@@ -266,6 +233,12 @@ def _gemini_tools_to_internal(
     if not tools:
         return None, None
 
+    # The modes in which Google "ensures function schema adherence".
+    strict = bool(
+        tool_config
+        and tool_config.functionCallingConfig
+        and tool_config.functionCallingConfig.mode.upper() in {"ANY", "VALIDATED"}
+    )
     internal_tools: list[FunctionTool] = []
     for tool in tools:
         internal_tools.extend(
@@ -273,7 +246,8 @@ def _gemini_tools_to_internal(
                 type="function",
                 name=decl.name,
                 description=decl.description,
-                parameters=decl.parameters,
+                parameters=decl.parametersJsonSchema or normalize_openapi_schema(decl.parameters),
+                strict=strict,
             )
             for decl in tool.functionDeclarations or []
         )
@@ -377,7 +351,7 @@ def _log_ignored_gemini_options(
     """Debug-log valid Gemini options that the Gemini Web client cannot forward.
 
     `response_schema` is the already-translated result of `_gemini_response_schema`, passed in
-    rather than recomputed so the OpenAPI translation and its validation run once per request.
+    rather than recomputed.
     """
     ignored: set[str] = set()
     if "safetySettings" in request.model_fields_set:
@@ -387,8 +361,7 @@ def _log_ignored_gemini_options(
         supported_structured_fields: set[str] = set()
         if gen_cfg.responseMimeType == "application/json":
             supported_structured_fields.add("responseMimeType")
-        # The schema fields count as honored only if one survived translation. An empty schema
-        # is valid and still counts; `None` alone means translation failed or none was supplied.
+        # An empty schema still counts; `None` means none was sent, or JSON was not asked for.
         if response_schema is not None:
             supported_structured_fields.update(("responseSchema", "responseJsonSchema"))
         ignored.update(
@@ -397,8 +370,6 @@ def _log_ignored_gemini_options(
 
     if request.toolConfig and (call_config := request.toolConfig.functionCallingConfig):
         mode = call_config.mode.upper()
-        if mode == "VALIDATED":
-            ignored.add("toolConfig.functionCallingConfig.mode")
         if call_config.allowedFunctionNames and mode not in {"ANY", "VALIDATED"}:
             ignored.add("toolConfig.functionCallingConfig.allowedFunctionNames")
 
@@ -459,7 +430,11 @@ def _validate_gemini_request(request: GeminiGenerateContentRequest) -> str | Non
 
 
 def _gemini_response_schema(gen_cfg: GeminiGenerationConfig) -> dict[str, Any] | None:
-    """Return the requested response schema as JSON Schema, or None if it cannot be used."""
+    """The requested response schema as JSON Schema, or None if none was sent.
+
+    A `responseSchema` whose translation is not valid JSON Schema is returned all the same:
+    `_build_structured_requirement` shows it to the model without enforcing it.
+    """
     if gen_cfg.responseMimeType != "application/json":
         return None
 
@@ -469,14 +444,7 @@ def _gemini_response_schema(gen_cfg: GeminiGenerationConfig) -> dict[str, Any] |
     if gen_cfg.responseSchema is None:
         return None
 
-    schema = normalize_openapi_schema(gen_cfg.responseSchema)
-    try:
-        validate_json_schema(schema)
-    except ValueError as exc:
-        # Enforcing a schema we could not translate would reject good answers.
-        logger.debug(f"[Gemini API] Ignoring responseSchema that is not representable: {exc}")
-        return None
-    return schema
+    return normalize_openapi_schema(gen_cfg.responseSchema)
 
 
 def _gemini_structured_requirement(
@@ -601,6 +569,7 @@ async def gemini_generate_content(
         require_account=needs_upload,
     )
 
+    sent_prepared = msgs
     if session:
         if not remain:
             err = _to_gemini_error(400, "No new messages to send.", "INVALID_ARGUMENT")
@@ -609,7 +578,8 @@ async def gemini_generate_content(
         input_msgs = _prepare_messages_for_model(
             remain, internal_tools, tool_choice, extra_instr, False
         )
-        m_input, files = await GeminiClientWrapper.process_conversation(input_msgs, tmp_dir)
+        sent_prepared = input_msgs
+        to_send = input_msgs
         logger.debug(
             f"[Gemini API] Reusing session {reprlib.repr(session.metadata)}"
             f" - sending {len(input_msgs)} message(s)."
@@ -618,11 +588,21 @@ async def gemini_generate_content(
         try:
             client = await pool.acquire(require_account=needs_upload)
             session = client.start_chat(model=client.usable_model(model_obj))
-            m_input, files = await GeminiClientWrapper.process_conversation(msgs, tmp_dir)
         except Exception as e:
             logger.exception("[Gemini API] Failed to prepare session")
             err = _to_gemini_error(503, str(e), "UNAVAILABLE")
             return JSONResponse(status_code=503, content=err.model_dump(mode="json"))
+        to_send = msgs
+
+    try:
+        m_input, files = await GeminiClientWrapper.process_conversation(to_send, tmp_dir)
+    except ValueError as exc:
+        err = _to_gemini_error(400, str(exc), "INVALID_ARGUMENT")
+        return JSONResponse(status_code=400, content=err.model_dump(mode="json"))
+    except Exception as exc:
+        logger.exception("[Gemini API] Failed to prepare conversation")
+        err = _to_gemini_error(503, str(exc), "UNAVAILABLE")
+        return JSONResponse(status_code=503, content=err.model_dump(mode="json"))
 
     try:
         assert session is not None
@@ -630,7 +610,7 @@ async def gemini_generate_content(
         logger.debug(
             f"[Gemini API] Client: {client.id}, input len: {len(m_input)}, files: {len(files)}"
         )
-        resp, session, client = await _send_with_internal_fallback(
+        resp, session, client, prepared_used = await _send_with_internal_fallback(
             pool=pool,
             db=db,
             resolved_model=model_obj,
@@ -639,6 +619,7 @@ async def gemini_generate_content(
             current_input=m_input,
             files=cast("list[Path | str | io.BytesIO]", files),
             full_prepared_messages=msgs,
+            prepared_messages=sent_prepared,
             stored_conversation=stored_conv,
             tmp_dir=tmp_dir,
             stream=False,
@@ -660,20 +641,23 @@ async def gemini_generate_content(
 
     try:
         thoughts, visible_output, storage_output, tool_calls = process_llm_output(
-            thoughts, raw_clean, structured_requirement
+            thoughts, raw_clean, structured_requirement, internal_tools or (), tool_choice
         )
     except StructuredOutputValidationError as exc:
+        err = _to_gemini_error(502, str(exc), "INTERNAL")
+        return JSONResponse(status_code=502, content=err.model_dump(mode="json"))
+    except ToolCallValidationError as exc:
         err = _to_gemini_error(502, str(exc), "INTERNAL")
         return JSONResponse(status_code=502, content=err.model_dump(mode="json"))
     if choice_error := _tool_choice_failure(tool_choice, tool_calls):
         err = _to_gemini_error(502, choice_error, "INTERNAL")
         return JSONResponse(status_code=502, content=err.model_dump(mode="json"))
 
-    # Images: collect Gemini images → inlineData parts + markdown URL for LMDB persistence
+    # Images: collect Gemini images → inlineData parts + file items for LMDB persistence
+    images: list[GeminiInlineData] = []
     image_parts: list[GeminiPart] = []
     seen_hashes: set[str] = set()
     image_store = get_media_store_dir()
-    base_url = str(raw_request.base_url).rstrip("/")
     for image in resp.images or []:
         try:
             b64_str, _w, _h, fname, file_hash = await _image_to_base64(image, image_store)
@@ -690,16 +674,13 @@ async def gemini_generate_content(
                 ".gif": "image/gif",
             }
             mime_type = mime_map.get(suffix, "image/png")
-            image_parts.append(
-                GeminiPart(inlineData=GeminiInlineData(mimeType=mime_type, data=b64_str))
-            )
-            token = get_media_token(fname)
-            img_url = f"{base_url}/media/{fname}?token={token}"
-            storage_output += f"\n\n![{fname}]({img_url})"
+            inline = GeminiInlineData(mimeType=mime_type, data=b64_str)
+            images.append(inline)
+            image_parts.append(GeminiPart(inlineData=inline))
         except Exception as exc:
             logger.warning(f"[Gemini API] Failed to process image: {exc}")
 
-    usage_tuple = calculate_usage(messages, visible_output, tool_calls, thoughts)
+    usage_tuple = calculate_usage(prepared_used, visible_output, tool_calls, thoughts)
 
     _persist_conversation(
         db,
@@ -707,12 +688,15 @@ async def gemini_generate_content(
         client,
         session.metadata,
         msgs,
-        storage_output,
+        _stored_reply(storage_output, images),
         tool_calls,
     )
 
-    return _to_gemini_response(
-        visible_output, tool_calls, thoughts, usage_tuple, model_name, image_parts
+    # Unset fields are left out, as Google does and as the streaming route already did.
+    return dump_model(
+        _to_gemini_response(
+            visible_output, tool_calls, thoughts, usage_tuple, model_name, image_parts
+        )
     )
 
 
@@ -757,6 +741,7 @@ async def gemini_stream_generate_content(
         require_account=needs_upload,
     )
 
+    sent_prepared = msgs
     if session:
         if not remain:
             err = _to_gemini_error(400, "No new messages to send.", "INVALID_ARGUMENT")
@@ -765,21 +750,32 @@ async def gemini_stream_generate_content(
         input_msgs = _prepare_messages_for_model(
             remain, internal_tools, tool_choice, extra_instr, False
         )
-        m_input, files = await GeminiClientWrapper.process_conversation(input_msgs, tmp_dir)
+        sent_prepared = input_msgs
+        to_send = input_msgs
     else:
         try:
             client = await pool.acquire(require_account=needs_upload)
             session = client.start_chat(model=client.usable_model(model_obj))
-            m_input, files = await GeminiClientWrapper.process_conversation(msgs, tmp_dir)
         except Exception as e:
             logger.exception("[Gemini API] Failed to prepare streaming session")
             err = _to_gemini_error(503, str(e), "UNAVAILABLE")
             return JSONResponse(status_code=503, content=err.model_dump(mode="json"))
+        to_send = msgs
+
+    try:
+        m_input, files = await GeminiClientWrapper.process_conversation(to_send, tmp_dir)
+    except ValueError as exc:
+        err = _to_gemini_error(400, str(exc), "INVALID_ARGUMENT")
+        return JSONResponse(status_code=400, content=err.model_dump(mode="json"))
+    except Exception as exc:
+        logger.exception("[Gemini API] Failed to prepare conversation")
+        err = _to_gemini_error(503, str(exc), "UNAVAILABLE")
+        return JSONResponse(status_code=503, content=err.model_dump(mode="json"))
 
     try:
         assert session is not None
         assert client is not None
-        generator, session, client = await _send_with_internal_fallback(
+        generator, session, client, prepared_used = await _send_with_internal_fallback(
             pool=pool,
             db=db,
             resolved_model=model_obj,
@@ -788,6 +784,7 @@ async def gemini_stream_generate_content(
             current_input=m_input,
             files=cast("list[Path | str | io.BytesIO]", files),
             full_prepared_messages=msgs,
+            prepared_messages=sent_prepared,
             stored_conversation=stored_conv,
             tmp_dir=tmp_dir,
             stream=True,
@@ -808,8 +805,10 @@ async def gemini_stream_generate_content(
         client_wrapper=client,
         session=session,
         tool_choice=tool_choice,
+        tools=internal_tools or (),
         structured_requirement=structured_requirement,
         base_url=str(raw_request.base_url).rstrip("/"),
+        prepared=prepared_used,
     )
 
 
@@ -825,6 +824,8 @@ def _create_gemini_streaming_response(
     tool_choice: Literal["none", "auto", "required"] | ToolChoiceFunction | None,
     structured_requirement=None,
     base_url: str = "",
+    tools: Sequence[Any] | None = None,
+    prepared: list[AppMessage] | None = None,
 ) -> StreamingResponse:
     """Create a Gemini-format SSE streaming response."""
 
@@ -914,10 +915,15 @@ def _create_gemini_streaming_response(
         # which cannot say anything more useful than that something broke.
         try:
             _thoughts, visible_output, storage_output, tool_calls = process_llm_output(
-                full_thoughts, full_text, structured_requirement
+                full_thoughts, full_text, structured_requirement, tools, tool_choice
             )
         except StructuredOutputValidationError as exc:
             logger.warning(f"[Gemini API] Structured output rejected mid-stream: {exc}")
+            err_resp = _to_gemini_error(502, str(exc), "INTERNAL")
+            yield f"data: {orjson.dumps(err_resp.model_dump(mode='json')).decode('utf-8')}\n\n"
+            return
+        except ToolCallValidationError as exc:
+            logger.warning(f"[Gemini API] Tool call rejected mid-stream: {exc}")
             err_resp = _to_gemini_error(502, str(exc), "INTERNAL")
             yield f"data: {orjson.dumps(err_resp.model_dump(mode='json')).decode('utf-8')}\n\n"
             return
@@ -946,6 +952,7 @@ def _create_gemini_streaming_response(
 
             image_store = get_media_store_dir()
             seen_hashes: set[str] = set()
+            images: list[GeminiInlineData] = []
             for image in all_images:
                 try:
                     b64_str, _w, _h, fname, file_hash = await _image_to_base64(image, image_store)
@@ -962,18 +969,13 @@ def _create_gemini_streaming_response(
                         ".gif": "image/gif",
                     }
                     mime_type = mime_map.get(suffix, "image/png")
+                    inline = GeminiInlineData(mimeType=mime_type, data=b64_str)
                     img_chunk = GeminiGenerateContentResponse(
                         candidates=[
                             GeminiCandidate(
                                 content=GeminiContent(
                                     role="model",
-                                    parts=[
-                                        GeminiPart(
-                                            inlineData=GeminiInlineData(
-                                                mimeType=mime_type, data=b64_str
-                                            )
-                                        )
-                                    ],
+                                    parts=[GeminiPart(inlineData=inline)],
                                 ),
                                 index=0,
                             )
@@ -981,13 +983,16 @@ def _create_gemini_streaming_response(
                     )
                     payload = img_chunk.model_dump(mode="json", exclude_none=True)
                     yield f"data: {orjson.dumps(payload).decode('utf-8')}\n\n"
-                    token = get_media_token(fname)
-                    img_url = f"{base_url}/media/{fname}?token={token}"
-                    storage_output += f"\n\n![{fname}]({img_url})"
+                    images.append(inline)
                 except Exception as exc:
                     logger.warning(f"[Gemini API] Failed to process streaming image: {exc}")
             # Final chunk (finishReason + usageMetadata)
-            usage_tuple = calculate_usage(original_messages, visible_output, tool_calls, _thoughts)
+            usage_tuple = calculate_usage(
+                prepared if prepared is not None else original_messages,
+                visible_output,
+                tool_calls,
+                _thoughts,
+            )
             p_tok, c_tok, t_tok, r_tok = usage_tuple
 
             final_parts: list[GeminiPart] = []
@@ -1042,7 +1047,7 @@ def _create_gemini_streaming_response(
                 client_wrapper,
                 session.metadata,
                 messages,
-                storage_output,
+                _stored_reply(storage_output, images),
                 tool_calls,
             )
         except Exception as exc:

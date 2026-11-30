@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, StrictBool, model_validator
+from pydantic import BaseModel, Field, StrictBool, ValidationError, model_validator
 
 
 @dataclass
@@ -39,6 +39,7 @@ class FunctionDefinition(BaseModel):
     name: str
     description: str | None = Field(default=None)
     parameters: dict[str, Any] | None = Field(default=None)
+    strict: bool | None = Field(default=None)
 
 
 class ChatCompletionRequestContentItem(BaseModel):
@@ -184,17 +185,35 @@ class ChatCompletionResponse(BaseModel):
     system_fingerprint: str | None = Field(default=None)
 
 
+def _infer_input_part_type(part: Any) -> Any:
+    """Name an untyped input part after the fields it carries.
+
+    The part models require `type`, so without this a part sent without one would match none of
+    them and the message would be rejected whole. The kind is what its fields name, as OpenAI's
+    own clients send it.
+    """
+    if not isinstance(part, dict) or "type" in part:
+        return part
+    if "image_url" in part:
+        return {**part, "type": "input_image"}
+    if "file_url" in part or "file_data" in part or "file_id" in part:
+        return {**part, "type": "input_file"}
+    if "text" in part:
+        return {**part, "type": "input_text"}
+    return part
+
+
 class ResponseInputText(BaseModel):
     """Text content item in a Responses API input message."""
 
-    type: Literal["input_text"] | None = Field(default="input_text")
+    type: Literal["input_text"]
     text: str | None = Field(default=None)
 
 
 class ResponseInputImage(BaseModel):
     """Image content item in a Responses API input message."""
 
-    type: Literal["input_image"] | None = Field(default="input_image")
+    type: Literal["input_image"]
     detail: Literal["auto", "low", "high"] | None = Field(default=None)
     file_id: str | None = Field(default=None)
     image_url: str | None = Field(default=None)
@@ -203,7 +222,7 @@ class ResponseInputImage(BaseModel):
 class ResponseInputFile(BaseModel):
     """File content item in a Responses API input message."""
 
-    type: Literal["input_file"] | None = Field(default="input_file")
+    type: Literal["input_file"]
     file_id: str | None = Field(default=None)
     file_url: str | None = Field(default=None)
     file_data: str | None = Field(default=None)
@@ -235,6 +254,14 @@ class ResponseInputMessage(BaseModel):
     content: str | list[ResponseInputText | ResponseInputImage | ResponseInputFile]
     status: Literal["in_progress", "completed", "incomplete"] = Field(default="completed")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _type_each_part(cls, data: Any) -> Any:
+        """Infer the kind of each part sent without a `type`."""
+        if isinstance(data, dict) and isinstance(data.get("content"), list):
+            return {**data, "content": [_infer_input_part_type(part) for part in data["content"]]}
+        return data
+
 
 class ResponseFunctionToolCall(BaseModel):
     """An assistant function-call item replayed as part of the input history."""
@@ -257,6 +284,14 @@ class FunctionCallOutput(BaseModel):
         default=None
     )
     status: Literal["in_progress", "completed", "incomplete"] | None = Field(default="completed")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _type_each_part(cls, data: Any) -> Any:
+        """Infer the kind of each output part sent without a `type`."""
+        if isinstance(data, dict) and isinstance(data.get("output"), list):
+            return {**data, "output": [_infer_input_part_type(part) for part in data["output"]]}
+        return data
 
 
 class FunctionTool(BaseModel):
@@ -462,6 +497,40 @@ class ResponseCreateRequest(BaseModel):
     response_format: dict[str, Any] | None = Field(default=None)
     metadata: dict[str, Any] | None = Field(default=None)
     parallel_tool_calls: bool | None = Field(default=True)
+    # Declared only so that the route can refuse them: see `create_response`.
+    previous_response_id: str | None = Field(default=None)
+    conversation: Any = Field(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _role_items_are_messages(cls, data: Any) -> Any:
+        """Refuse a message item that cannot be read, instead of letting it match a tool call.
+
+        `ResponseFunctionToolCall` has only optional fields, so without this check a message with
+        an unusable part would validate as one and be dropped, answering 200 with the message
+        missing. An item that names a `role` is read only as a message.
+        """
+        if not isinstance(data, dict):
+            return data
+        items = data.get("input")
+        if not isinstance(items, list):
+            return data
+        for index, item in enumerate(items):
+            if not isinstance(item, dict) or "role" not in item:
+                continue
+            try:
+                ResponseInputMessage.model_validate(item)
+                continue
+            except ValidationError as message_error:
+                try:
+                    ResponseOutputMessage.model_validate(item)
+                    continue
+                except ValidationError:
+                    first = message_error.errors()[0]
+                    raise ValueError(
+                        f"input[{index}] is not a readable message: {first['msg']}"
+                    ) from message_error
+        return data
 
 
 class ResponseCreateResponse(BaseModel):

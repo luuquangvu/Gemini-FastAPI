@@ -11,12 +11,12 @@ out traversal - without being so narrow that a legitimate extension becomes an u
 import os
 
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 
 from app.server.media import _resolve_media_file
-from app.server.middleware import RequestBodyLimitMiddleware
+from app.server.middleware import RequestBodyLimitMiddleware, add_exception_handlers
 
 LIMIT = 100
 
@@ -135,6 +135,57 @@ def test_requests_without_a_body_are_untouched():
 
     with TestClient(app) as client:
         assert client.get("/v1/ping").status_code == 200
+
+
+def _build_error_envelope_app() -> FastAPI:
+    """A bare app with the shared handlers, so no Gemini client is involved."""
+    app = FastAPI()
+    add_exception_handlers(app)
+
+    @app.get("/v1/boom")
+    async def openai_boom():
+        raise HTTPException(status_code=400, detail="bad")
+
+    @app.get("/v1beta/boom")
+    async def google_boom():
+        raise HTTPException(status_code=400, detail="bad")
+
+    @app.get("/v1/count")
+    async def openai_count(limit: int):
+        return {"limit": limit}
+
+    return app
+
+
+def test_each_api_answers_an_http_error_in_its_own_envelope():
+    """An error must read the way the SDK that made the call expects it to."""
+    with TestClient(_build_error_envelope_app()) as client:
+        openai = client.get("/v1/boom")
+        google = client.get("/v1beta/boom")
+
+    assert openai.status_code == 400
+    assert openai.json() == {
+        "error": {
+            "message": "bad",
+            "type": "invalid_request_error",
+            "param": None,
+            "code": None,
+        }
+    }
+    assert google.status_code == 400
+    assert google.json() == {"error": {"code": 400, "message": "bad", "status": "INVALID_ARGUMENT"}}
+
+
+def test_a_malformed_request_is_a_bad_request_in_the_openai_envelope():
+    """FastAPI's own answer is a 422; OpenAI's clients expect a 400 they can report."""
+    with TestClient(_build_error_envelope_app()) as client:
+        response = client.get("/v1/count")
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] is None
+    assert error["code"] is None
 
 
 STEM = "img_" + "0" * 32

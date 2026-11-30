@@ -287,22 +287,28 @@ def strip_markdown_fence(s: str) -> str:
     return s[len(match.group(0)) : -len(fence)].strip()
 
 
-def _parse_tool_argument_value(raw_value: str) -> JsonValue:
-    """Convert a tagged tool argument into the most specific JSON-compatible value.
+def _parse_tool_argument_value(raw_value: str, validator: Any) -> JsonValue:
+    """A tagged tool argument as JSON when it parses, else as text.
 
-    JSON literals, arrays, and objects are preserved so downstream clients receive
-    strict argument types, while plain text values remain strings for compatibility.
+    The text is kept when only it fits the parameter's schema, which `validator` checks: a ZIP
+    code `10001` declared as a string stays a string.
     """
     value = strip_markdown_fence(raw_value)
     if not value:
         return ""
 
     try:
-        parsed_value: Any = orjson.loads(value)
+        parsed = orjson.loads(value)
     except orjson.JSONDecodeError:
         return value
-
-    return parsed_value
+    if (
+        validator is not None
+        and not isinstance(parsed, str)
+        and _accepts(validator, value)
+        and _accepts(validator, parsed) is False
+    ):
+        return value
+    return parsed
 
 
 def estimate_tokens(text: str | None) -> int:
@@ -312,6 +318,14 @@ def estimate_tokens(text: str | None) -> int:
 
 class StructuredOutputValidationError(ValueError):
     """Raised when model output cannot satisfy a requested JSON Schema."""
+
+
+class ToolCallValidationError(ValueError):
+    """Raised when a tool call the request does not allow is returned.
+
+    A call names a tool the request does not offer, or its arguments break a strict one's
+    parameter schema.
+    """
 
 
 class SchemaEvaluationTimeoutError(ValueError):
@@ -396,6 +410,42 @@ def _bounded_validator_for(schema: dict[str, Any]):
         )
         _bounded_validator_classes[base] = bounded
     return bounded(schema, registry=_SCHEMA_REGISTRY)
+
+
+# Not being able to evaluate a schema is this wrapper failing to check, not the model failing to
+# comply, so the two functions below log it and never report a violation: under `strict` that
+# would 502 a conforming reply.
+def _schema_validator(schema: dict[str, Any], subject: str) -> Any:
+    """A validator for a client's schema; None, logged, when it is not valid JSON Schema."""
+    try:
+        validator = _bounded_validator_for(schema)
+        validator.check_schema(schema)
+    except Exception as exc:
+        logger.warning(f"{subject} left unverified, schema is not usable: {exc}")
+        return None
+    return validator
+
+
+def _schema_violation(validator: Any, instance: Any, subject: str) -> str | None:
+    """How `instance` fails the validator's schema; None when it conforms or cannot be checked."""
+    try:
+        validator.validate(instance)
+    except ValidationError as exc:
+        return exc.message
+    except SchemaEvaluationTimeoutError as exc:
+        logger.warning(f"{subject} left unverified, schema evaluation timed out: {exc}")
+    except Exception as exc:
+        # `check_schema` does not resolve `$ref`s, so unresolvable references surface only here.
+        logger.warning(f"{subject} left unverified, schema is not usable: {exc}")
+    return None
+
+
+def _accepts(validator: Any, value: Any) -> bool | None:
+    """Whether the validator's schema accepts `value`; None when that cannot be evaluated."""
+    try:
+        return validator.is_valid(value)
+    except Exception:
+        return None
 
 
 def validate_json_schema(schema: dict[str, Any]) -> None:
@@ -664,14 +714,32 @@ def strip_system_hints(text: str) -> str:
     return TAGGED_RESULT_RE.sub("", cleaned)
 
 
-def _process_tools_internal(text: str, extract: bool = True) -> tuple[str, list[AppToolCall]]:
+def _offered_tools(tools: Sequence[Any] | None) -> dict[str, Any] | None:
+    """Map a declared tool's name to its definition, or None when the caller supplied no list."""
+    if tools is None:
+        return None
+    offered: dict[str, Any] = {}
+    for tool in tools:
+        fn = getattr(tool, "function", tool)
+        name = getattr(fn, "name", None)
+        if isinstance(name, str) and name:
+            offered[name] = fn
+    return offered
+
+
+def _process_tools_internal(
+    text: str, extract: bool = True, tools: Sequence[Any] | None = None
+) -> tuple[str, list[AppToolCall]]:
     """Extract tool metadata and return text stripped of technical markers.
 
-    Tagged arguments preserve JSON-compatible types and receive deterministic call IDs.
+    Tagged arguments preserve JSON-compatible types and receive deterministic call IDs. When
+    `tools` is given, a call must name one of them and its arguments are checked against that
+    tool's parameter schema.
     """
     if not text:
         return text, []
 
+    offered = _offered_tools(tools)
     tool_calls: list[AppToolCall] = []
 
     def _create_tool_call(name: str, raw_args: str) -> None:
@@ -684,6 +752,11 @@ def _process_tools_internal(text: str, extract: bool = True) -> tuple[str, list[
         name = unescape_text(name.strip())
         raw_args = unescape_text(raw_args)
 
+        if offered is not None and name not in offered:
+            raise ToolCallValidationError(
+                f"The model called {name!r}, which the request does not offer"
+            )
+
         # Leftovers mean the call was cut short: drop it rather than emit partial arguments.
         residue = TAGGED_ARG_RE.sub("", raw_args).strip()
         if residue:
@@ -692,11 +765,39 @@ def _process_tools_internal(text: str, extract: bool = True) -> tuple[str, list[
             )
             return
 
+        fn = offered[name] if offered is not None else None
+        subject = f"Arguments of tool call {name!r}"
+        validator = (
+            _schema_validator(fn.parameters, subject) if fn is not None and fn.parameters else None
+        )
+        properties: dict[str, Any] = {}
+        if fn is not None and isinstance(fn.parameters, dict):
+            raw_properties = fn.parameters.get("properties")
+            if isinstance(raw_properties, dict):
+                properties = raw_properties
+
         arg_matches = TAGGED_ARG_RE.findall(raw_args)
-        args_dict = {
-            arg_name.strip(): _parse_tool_argument_value(arg_value)
-            for arg_name, arg_value in arg_matches
-        }
+        args_dict: dict[str, JsonValue] = {}
+        for arg_name, arg_value in arg_matches:
+            arg_name = arg_name.strip()
+            param = properties.get(arg_name)
+            # Evolved from the root, so a `$ref` in the parameter still resolves.
+            param_validator = (
+                validator.evolve(schema=param)
+                if validator is not None and param is not None
+                else None
+            )
+            args_dict[arg_name] = _parse_tool_argument_value(arg_value, param_validator)
+        if validator is not None and (
+            violation := _schema_violation(validator, args_dict, subject)
+        ):
+            if fn is not None and bool(getattr(fn, "strict", False)):
+                raise ToolCallValidationError(
+                    f"The arguments of the model's call to {name!r} fail its strict schema: "
+                    f"{violation}"
+                )
+            logger.warning(f"The arguments of tool call {name!r} fail its schema: {violation}")
+
         arguments = orjson.dumps(args_dict).decode("utf-8")
         logger.debug(f"Successfully parsed {len(args_dict)} arguments for tool: {name}")
 
@@ -725,9 +826,11 @@ def remove_tool_call_blocks(text: str) -> str:
     return cleaned
 
 
-def extract_tool_calls(text: str) -> tuple[str, list[AppToolCall]]:
+def extract_tool_calls(
+    text: str, tools: Sequence[Any] | None = None
+) -> tuple[str, list[AppToolCall]]:
     """Extract tool calls and return cleaned text."""
-    return _process_tools_internal(text, extract=True)
+    return _process_tools_internal(text, extract=True, tools=tools)
 
 
 def text_from_message(message: AppMessage) -> str:
@@ -964,38 +1067,18 @@ def canonicalize_structured_output(
         return None
 
     # An empty schema is JSON mode: parsing was the whole requirement.
-    if structured_requirement.schema:
-        try:
-            deadline_token = _schema_regex_deadline.set(
-                time.monotonic() + SCHEMA_REGEX_BUDGET_SECONDS
-            )
-            try:
-                _bounded_validator_for(structured_requirement.schema).validate(structured_payload)
-            finally:
-                _schema_regex_deadline.reset(deadline_token)
-        except ValidationError as exc:
-            logger.warning(
-                f"Structured response failed schema validation "
-                f"(schema={structured_requirement.schema_name}): {exc.message}"
-            )
-            return None
-        # Both branches below are this wrapper failing to check, not the model failing to comply,
-        # so neither reports a violation: under `strict` that would 502 a conforming reply.
-        except SchemaEvaluationTimeoutError as exc:
-            logger.warning(
-                f"Structured response left unverified, schema evaluation timed out "
-                f"(schema={structured_requirement.schema_name}): {exc}"
-            )
-        except Exception as exc:
-            # `check_schema` does not resolve `$ref`s, so unresolvable references and foreign
-            # dialects surface only here.
-            logger.warning(
-                f"Structured response left unverified, schema is not usable "
-                f"({structured_requirement.schema_name!r}): {exc}"
-            )
+    name = structured_requirement.schema_name
+    subject = f"Structured response ({name!r})"
+    if (
+        structured_requirement.schema
+        and (validator := _schema_validator(structured_requirement.schema, subject))
+        and (violation := _schema_violation(validator, structured_payload, subject))
+    ):
+        logger.warning(f"Structured response failed schema validation (schema={name}): {violation}")
+        return None
 
     canonical_output = orjson.dumps(structured_payload).decode("utf-8")
-    logger.debug(f"Structured response fulfilled (schema={structured_requirement.schema_name}).")
+    logger.debug(f"Structured response fulfilled (schema={name}).")
     return canonical_output
 
 
@@ -1003,41 +1086,54 @@ def process_llm_output(
     thoughts: str | None,
     raw_text: str,
     structured_requirement: StructuredOutputRequirement | None,
+    tools: Sequence[Any] | None = None,
+    tool_choice: object = None,
 ) -> tuple[str | None, str, str, list[AppToolCall]]:
     """Post-process Gemini output to extract tool calls and prepare clean text.
 
     Unwraps structured JSON fences and prepares clean text for display and storage.
     Returns: (thoughts, visible_text, storage_output, tool_calls).
+    Raises `ToolCallValidationError` for a call `tools` and `tool_choice` do not allow.
     """
-    if thoughts:
-        thoughts = thoughts.strip()
+    # One regex budget for the whole reply, shared by every tool call and the response format.
+    deadline_token = _schema_regex_deadline.set(time.monotonic() + SCHEMA_REGEX_BUDGET_SECONDS)
+    try:
+        if thoughts:
+            thoughts = thoughts.strip()
 
-    visible_output, tool_calls = extract_tool_calls(raw_text)
-    if tool_calls:
-        logger.debug(f"Detected {len(tool_calls)} tool call(s) in model output.")
+        visible_output, tool_calls = extract_tool_calls(
+            raw_text, () if tool_choice == "none" else tools
+        )
+        if tool_calls:
+            logger.debug(f"Detected {len(tool_calls)} tool call(s) in model output.")
 
-    visible_output = visible_output.strip()
-    storage_output = visible_output
+        visible_output = visible_output.strip()
+        storage_output = visible_output
 
-    if structured_requirement and visible_output:
-        canonical_output = canonicalize_structured_output(visible_output, structured_requirement)
-        if canonical_output is not None:
-            visible_output = canonical_output
-            storage_output = canonical_output
-        elif tool_calls:
-            # The format constrains the final answer, not a turn that asks for a tool.
-            logger.debug(
-                "Skipping structured-output enforcement for a turn that returned tool call(s)."
+        if structured_requirement and visible_output:
+            canonical_output = canonicalize_structured_output(
+                visible_output, structured_requirement
             )
-        elif structured_requirement.strict:
-            raise StructuredOutputValidationError(
-                f"Model output did not satisfy JSON Schema {structured_requirement.schema_name!r}"
-            )
-        else:
-            logger.warning(
-                f"Returning unstructured text for best-effort response format "
-                f"{structured_requirement.schema_name!r}."
-            )
+            if canonical_output is not None:
+                visible_output = canonical_output
+                storage_output = canonical_output
+            elif tool_calls:
+                # The format constrains the final answer, not a turn that asks for a tool.
+                logger.debug(
+                    "Skipping structured-output enforcement for a turn that returned tool call(s)."
+                )
+            elif structured_requirement.strict:
+                raise StructuredOutputValidationError(
+                    f"Model output did not satisfy JSON Schema "
+                    f"{structured_requirement.schema_name!r}"
+                )
+            else:
+                logger.warning(
+                    f"Returning unstructured text for best-effort response format "
+                    f"{structured_requirement.schema_name!r}."
+                )
+    finally:
+        _schema_regex_deadline.reset(deadline_token)
 
     return thoughts, visible_output, storage_output, tool_calls
 

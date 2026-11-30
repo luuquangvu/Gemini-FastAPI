@@ -7,9 +7,11 @@ and dropped; only malformed or unrepresentable *content* is refused.
 
 import base64
 import time
+from typing import Any
 
 import orjson
 import pytest
+from loguru import logger
 from pydantic import ValidationError
 
 from app.models.core import AppContentItem, AppToolCall, AppToolCallFunction
@@ -17,9 +19,14 @@ from app.models.gemini_models import GeminiGenerateContentRequest, GeminiGenerat
 from app.models.models import (
     ChatCompletionNamedToolChoice,
     FunctionCallOutput,
+    FunctionDefinition,
+    FunctionTool,
     ResponseCreateRequest,
     ResponseFormatTextJSONSchemaConfig,
+    ResponseInputFile,
+    ResponseInputImage,
     ResponseInputMessage,
+    ResponseInputText,
     ResponseUsage,
     StructuredOutputRequirement,
     ToolChoiceFunction,
@@ -40,10 +47,12 @@ from app.server.gemini import (
     _gemini_tools_to_internal,
     _validate_gemini_request,
 )
+from app.utils.config import GeminiClientSettings, GeminiConfig
 from app.utils.helper import (
     SCHEMA_ADHERENCE_PROMPT,
     STRICT_SCHEMA_ADHERENCE_PROMPT,
     StructuredOutputValidationError,
+    ToolCallValidationError,
     canonicalize_structured_output,
     decode_base64_data,
     extract_tool_calls,
@@ -489,7 +498,7 @@ def test_invalid_response_json_schema_is_rejected():
 
 
 def test_untranslatable_response_schema_drops_enforcement_rather_than_failing():
-    """Verify untranslatable OpenAPI schemas drop enforcement instead of failing."""
+    """A schema we cannot check is still shown to the model, just not enforced."""
     request = _gemini_request(
         generationConfig={
             "responseMimeType": "application/json",
@@ -497,7 +506,15 @@ def test_untranslatable_response_schema_drops_enforcement_rather_than_failing():
         }
     )
     assert _validate_gemini_request(request) is None
-    assert _gemini_response_schema(_generation_config(request)) is None
+    assert _gemini_response_schema(_generation_config(request)) == {"type": "WHAT"}
+    schema, requirement = _gemini_structured_requirement(request)
+    # `{"type": "WHAT"}` translates to itself, but is not valid JSON Schema, so it goes into the
+    # prompt while the enforcement schema stays empty and strictness stays off.
+    assert schema == {"type": "WHAT"}
+    assert requirement is not None
+    assert requirement.strict is False
+    assert requirement.schema == {}
+    assert '"type":"WHAT"' in requirement.instruction
 
 
 def test_the_gemini_surface_asks_for_the_schema_without_enforcing_it():
@@ -900,6 +917,24 @@ def test_digest_is_identical_across_equivalent_representations():
     assert as_data_url.content_digest == as_file.content_digest
 
 
+def test_url_safe_base64_payload_hashes_like_the_standard_one():
+    r"""Google's Python SDK sends a replayed file back in the URL-safe alphabet.
+
+    `b"\xfb\xff"` is `+/8=` in standard Base64 and `-_8=` URL-safe, so a decoder that only
+    knows the standard alphabet would digest the raw text instead of the bytes.
+    """
+    payload = b"\xfb\xff"
+    standard = base64.b64encode(payload).decode()
+    url_safe = base64.urlsafe_b64encode(payload).decode()
+    assert standard != url_safe
+    assert "+" in standard
+    assert "/" in standard
+
+    from_standard = AppContentItem(type="file", file_data=standard, filename="a.bin")
+    from_url_safe = AppContentItem(type="file", file_data=url_safe, filename="a.bin")
+    assert from_standard.content_digest == from_url_safe.content_digest
+
+
 def test_only_payloads_excluded_from_serialization_get_a_digest():
     """Everything else survives the round trip and is compared directly."""
     assert AppContentItem(type="text", text="hi").content_digest is None
@@ -971,3 +1006,181 @@ def test_tool_call_with_language_tagged_parameter_fences():
     args = orjson.loads(tool_calls[0].function.arguments)
     assert args["code"] == "print('hello world')"
     assert args["config"] == {"timeout": 30, "debug": True}
+
+
+_WEATHER_SCHEMA = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"],
+}
+
+
+def _weather_tool(*, strict: bool | None = None, parameters: dict | None = None) -> FunctionTool:
+    return FunctionTool(
+        type="function",
+        name="get_weather",
+        parameters=parameters or _WEATHER_SCHEMA,
+        strict=strict,
+    )
+
+
+def test_a_call_to_an_undeclared_tool_is_rejected():
+    """A reply may only call the tools the request declared."""
+    with pytest.raises(ToolCallValidationError):
+        process_llm_output(None, TOOL_CALL_OUTPUT, None, ())
+    with pytest.raises(ToolCallValidationError):
+        process_llm_output(
+            None,
+            TOOL_CALL_OUTPUT,
+            None,
+            [FunctionTool(type="function", name="get_time")],
+        )
+
+
+def test_a_call_to_a_declared_tool_is_accepted():
+    """The same call passes once the request declares the tool it names."""
+    _, _, _, tool_calls = process_llm_output(
+        None, TOOL_CALL_OUTPUT, None, [_weather_tool(strict=True)]
+    )
+    assert [call.function.name for call in tool_calls] == ["get_weather"]
+    assert orjson.loads(tool_calls[0].function.arguments) == {"city": "Hanoi"}
+
+
+def test_tool_choice_none_rejects_a_declared_tool():
+    """Under tool_choice "none" every call is one the request does not offer."""
+    with pytest.raises(ToolCallValidationError):
+        process_llm_output(None, TOOL_CALL_OUTPUT, None, [_weather_tool()], "none")
+
+
+def test_strict_arguments_that_violate_the_schema_are_rejected():
+    """A `strict: true` function's arguments must satisfy its parameter schema."""
+    tool = _weather_tool(
+        strict=True,
+        parameters={
+            "type": "object",
+            "properties": {"city": {"type": "integer"}},
+            "required": ["city"],
+        },
+    )
+    with pytest.raises(ToolCallValidationError, match="strict schema"):
+        process_llm_output(None, TOOL_CALL_OUTPUT, None, [tool])
+
+
+@pytest.mark.parametrize("strict", [False, None])
+def test_a_non_strict_violation_is_returned_with_a_warning(strict):
+    """Without `strict: true` a schema miss only warns: the call is still returned."""
+    tool = _weather_tool(
+        strict=strict,
+        parameters={
+            "type": "object",
+            "properties": {"city": {"type": "integer"}},
+            "required": ["city"],
+        },
+    )
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message.record["message"])))
+    try:
+        _, _, _, tool_calls = process_llm_output(None, TOOL_CALL_OUTPUT, None, [tool])
+    finally:
+        logger.remove(sink)
+
+    assert [call.function.name for call in tool_calls] == ["get_weather"]
+    assert any("fail its schema" in message for message in messages)
+
+
+def test_a_numeric_string_that_only_fits_as_text_stays_a_string():
+    """A ZIP code declared as a string must not be turned into a number."""
+    raw = (
+        "[ToolCalls][Call:get_weather][CallParameter:city]10001[/CallParameter][/Call][/ToolCalls]"
+    )
+    _, _, _, tool_calls = process_llm_output(None, raw, None, [_weather_tool(strict=True)])
+    assert orjson.loads(tool_calls[0].function.arguments)["city"] == "10001"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_strict"),
+    [("ANY", True), ("VALIDATED", True), ("AUTO", False), ("NONE", False)],
+)
+def test_gemini_parameters_json_schema_and_strict_follow_the_mode(mode, expected_strict):
+    """ParametersJsonSchema is used as-is, and schema adherence modes set `strict`."""
+    schema = {"type": "object", "properties": {"x": {"type": "string"}}}
+    request = _gemini_request(
+        tools=[{"functionDeclarations": [{"name": "a", "parametersJsonSchema": schema}]}],
+        toolConfig={"functionCallingConfig": {"mode": mode}},
+    )
+    tools, _ = _gemini_tools_to_internal(request.tools, request.toolConfig)
+    assert tools is not None
+    assert tools[0].parameters == schema
+    assert tools[0].strict is expected_strict
+
+
+def test_function_definition_keeps_strict():
+    """Chat Completions must forward the `strict` flag instead of dropping it."""
+    assert FunctionDefinition(name="get_weather", strict=True).strict is True
+    assert FunctionDefinition(name="get_weather").strict is None
+
+
+def test_a_responses_request_declares_the_history_fields_it_refuses():
+    """`previous_response_id` and `conversation` exist only so the route can answer with a 400."""
+    request = ResponseCreateRequest(model="m", input="hi")
+    assert request.previous_response_id is None
+    assert request.conversation is None
+
+    explicit = ResponseCreateRequest(
+        model="m", input="hi", previous_response_id="resp_1", conversation="conv_1"
+    )
+    assert explicit.previous_response_id == "resp_1"
+    assert explicit.conversation == "conv_1"
+
+
+def test_auto_close_is_off_when_the_key_is_omitted():
+    """A configuration that leaves `auto_close` out matches the shipped default of false."""
+    config = GeminiConfig(
+        clients=[GeminiClientSettings(id="a", cookies="__Secure-1PSID=x")],
+        auto_refresh=True,
+        verbose=True,
+    )
+    assert config.auto_close is False
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"role": "user", "content": [{"type": "input_image", "image_url": "u", "detail": "max"}]},
+        {"role": "user", "content": [{"type": "input_txt", "text": "hi"}]},
+        {"role": "superuser", "content": "hi"},
+    ],
+    ids=["unknown-detail", "misspelled-part", "unknown-role"],
+)
+def test_a_responses_message_that_cannot_be_read_is_refused(item: dict[str, Any]):
+    """An item naming a role is a message; it must not validate as an empty tool call."""
+    with pytest.raises(ValidationError):
+        ResponseCreateRequest.model_validate({"model": "m", "input": [item]})
+
+
+@pytest.mark.parametrize(
+    ("part", "expected_type", "expected_literal"),
+    [
+        ({"text": "hi"}, ResponseInputText, "input_text"),
+        ({"image_url": "u", "detail": "high"}, ResponseInputImage, "input_image"),
+        ({"file_url": "https://example.com/a.png"}, ResponseInputFile, "input_file"),
+    ],
+    ids=["text", "image", "file"],
+)
+def test_an_untyped_responses_part_is_read_as_its_fields_name(
+    part, expected_type, expected_literal
+):
+    """A part without `type` is the kind its fields name, not text with everything dropped."""
+    request = ResponseCreateRequest.model_validate(
+        {"model": "m", "input": [{"role": "user", "content": [part]}]}
+    )
+
+    items = request.input
+    assert not isinstance(items, str)
+    message = items[0]
+    assert isinstance(message, ResponseInputMessage)
+    parts = message.content
+    assert not isinstance(parts, str)
+    parsed = parts[0]
+    assert isinstance(parsed, expected_type)
+    assert parsed.type == expected_literal

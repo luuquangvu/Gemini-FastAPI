@@ -11,7 +11,7 @@ import orjson
 import pytest
 
 from app.models.core import AppContentItem, AppMessage
-from app.services.lmdb import LMDBConversationStore
+from app.services.lmdb import LMDBConversationStore, _hash_message
 
 # `find` only searches the configured clients, so a stored conversation has to claim one.
 CLIENT_ID = "client-id-1"
@@ -79,6 +79,29 @@ def test_echoed_reasoning_still_matches_the_stored_turn(store):
     found = store.find(MODEL, echoed)
     assert found is not None
     assert found.metadata == ["c", "r", "rc"]
+
+
+def test_text_parts_hash_like_the_joined_string():
+    """A replayed assistant turn made of text parts is the prompt a stored string would give."""
+    as_parts = AppMessage(
+        role="assistant",
+        content=[
+            AppContentItem(type="text", text="Hel"),
+            AppContentItem(type="text", text="lo."),
+        ],
+    )
+    as_string = AppMessage(role="assistant", content="Hel\nlo.")
+    assert _hash_message(as_parts) == _hash_message(as_string)
+
+    # Only an all-text list collapses; a file item still tells the two apart.
+    with_file = AppMessage(
+        role="assistant",
+        content=[
+            AppContentItem(type="text", text="Hel"),
+            AppContentItem(type="file", filename="a.png"),
+        ],
+    )
+    assert _hash_message(with_file) != _hash_message(AppMessage(role="assistant", content="Hel"))
 
 
 def test_inline_media_with_the_same_bytes_matches_and_different_bytes_does_not(store):
