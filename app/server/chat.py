@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-import orjson
+import msgspec
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from gemini_webapi import ModelOutput
@@ -67,7 +67,7 @@ from app.server.middleware import (
 )
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
 from app.utils import g_config
-from app.utils.config import ChatMode
+from app.utils.config import ChatMode, ThinkingLevel
 from app.utils.helper import (
     SCHEMA_ADHERENCE_PROMPT,
     STREAM_FLUSH_TAIL_RE,
@@ -78,7 +78,6 @@ from app.utils.helper import (
     StructuredOutputValidationError,
     ToolCallValidationError,
     append_tool_hint_to_last_user_message,
-    build_image_generation_instruction,
     build_tool_prompt,
     calculate_usage,
     convert_to_app_messages,
@@ -88,6 +87,7 @@ from app.utils.helper import (
     normalize_app_message_role,
     normalize_llm_text,
     process_llm_output,
+    resolve_image_aspect_ratio,
     serialize_tool_choice_for_response,
     serialize_tools_for_response,
     strip_system_hints,
@@ -439,7 +439,7 @@ def _build_structured_requirement(
         )
         enforced_schema, strict = {}, False
 
-    pretty_schema = orjson.dumps(schema, option=orjson.OPT_SORT_KEYS).decode("utf-8")
+    pretty_schema = msgspec.json.encode(schema, order="sorted").decode("utf-8")
     instruction_parts = [
         STRUCTURED_JSON_WRAP_HINT,
         SCHEMA_ADHERENCE_PROMPT,
@@ -554,6 +554,20 @@ def _tool_choice_declaration_error(
     if isinstance(tool_choice, ToolChoiceTypes) and not has_image_tool:
         return "tool_choice='image_generation' requires an image_generation tool"
     return None
+
+
+def _responses_image_generation_options(
+    image_tools: list[ImageGeneration],
+    tool_choice: Any,
+) -> tuple[str | None, dict[str, str] | None]:
+    """Resolve the live image tool flag and options for a Responses request."""
+    if not image_tools or tool_choice == "none" or isinstance(tool_choice, ToolChoiceFunction):
+        return None, None
+
+    primary = image_tools[0]
+    aspect_ratio = resolve_image_aspect_ratio(primary.size)
+    image_options = {"aspect_ratio": aspect_ratio} if aspect_ratio else None
+    return "image", image_options
 
 
 def _validate_responses_input(items: Any) -> str | None:
@@ -1067,15 +1081,41 @@ def _can_upload(session: ChatSession) -> bool:
     return client.can_upload() if isinstance(client, GeminiClientWrapper) else True
 
 
+def _send_options(
+    *,
+    thinking_level: ThinkingLevel | str | None = None,
+    tool: str | None = None,
+    image_options: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build upstream send options without passing incompatible tool option groups."""
+    options: dict[str, Any] = {}
+    effective_level = (
+        thinking_level if thinking_level is not None else g_config.gemini.thinking_level
+    )
+    if effective_level is not None and str(effective_level).strip().lower() != "auto":
+        options["thinking_level"] = effective_level
+    if tool is not None:
+        options["tool"] = tool
+        if image_options is not None:
+            options["image_options"] = image_options
+    return options
+
+
 async def _send_with_split(
     session: ChatSession,
     text: str,
     files: list[Any] | None = None,
     stream: bool = False,
     temporary: bool = False,
+    thinking_level: ThinkingLevel | str | None = None,
+    tool: str | None = None,
+    image_options: dict[str, str] | None = None,
 ) -> AsyncGenerator[ModelOutput] | ModelOutput:
     """Send text to Gemini with configured generation options, using an attachment if too long."""
     limit = _effective_max_chars_per_request(temporary)
+    send_options = _send_options(
+        thinking_level=thinking_level, tool=tool, image_options=image_options
+    )
     if len(text) <= limit:
         try:
             if stream:
@@ -1083,13 +1123,13 @@ async def _send_with_split(
                     text,
                     files=files,
                     temporary=temporary,
-                    extended_thinking=g_config.gemini.extended_thinking,
+                    **send_options,
                 )
             return await session.send_message(
                 text,
                 files=files,
                 temporary=temporary,
-                extended_thinking=g_config.gemini.extended_thinking,
+                **send_options,
             )
         except Exception as e:
             logger.error(f"Error sending message to Gemini: {e}")
@@ -1125,13 +1165,13 @@ async def _send_with_split(
                 instruction,
                 files=final_files,
                 temporary=temporary,
-                extended_thinking=g_config.gemini.extended_thinking,
+                **send_options,
             )
         return await session.send_message(
             instruction,
             files=final_files,
             temporary=temporary,
-            extended_thinking=g_config.gemini.extended_thinking,
+            **send_options,
         )
     except Exception as e:
         logger.error(f"Error sending large text as file to Gemini: {e}")
@@ -1154,6 +1194,9 @@ async def _send_and_await_first_chunk(
     files: list[Any],
     stream: bool,
     temporary: bool,
+    thinking_level: ThinkingLevel | str | None = None,
+    tool: str | None = None,
+    image_options: dict[str, str] | None = None,
 ) -> AsyncGenerator[ModelOutput] | ModelOutput:
     """Send to Gemini, pulling the first streamed chunk so start-of-stream errors surface here.
 
@@ -1161,7 +1204,16 @@ async def _send_and_await_first_chunk(
     without this the request would not reach Google until the caller iterates - by which point
     the HTTP response has already been committed and a failure can no longer be recovered.
     """
-    output = await _send_with_split(session, text, files=files, stream=stream, temporary=temporary)
+    output = await _send_with_split(
+        session,
+        text,
+        files=files,
+        stream=stream,
+        temporary=temporary,
+        thinking_level=thinking_level,
+        tool=tool,
+        image_options=image_options,
+    )
     if not stream:
         return output
 
@@ -1191,6 +1243,9 @@ async def _send_with_internal_fallback(
     tmp_dir: Path,
     stream: bool,
     temporary: bool,
+    thinking_level: ThinkingLevel | str | None = None,
+    tool: str | None = None,
+    image_options: dict[str, str] | None = None,
 ) -> tuple[
     AsyncGenerator[ModelOutput] | ModelOutput,
     ChatSession,
@@ -1205,7 +1260,14 @@ async def _send_with_internal_fallback(
     """
     try:
         output = await _send_and_await_first_chunk(
-            session, current_input, files=files, stream=stream, temporary=temporary
+            session,
+            current_input,
+            files=files,
+            stream=stream,
+            temporary=temporary,
+            thinking_level=thinking_level,
+            tool=tool,
+            image_options=image_options,
         )
         return output, session, client, prepared_messages
     except ModelInvalidError:
@@ -1226,10 +1288,12 @@ async def _send_with_internal_fallback(
         fallback_input, fallback_files = await GeminiClientWrapper.process_conversation(
             full_prepared_messages, tmp_dir
         )
-        # Built before acquiring, so a replay that needs an upload is not handed to a guest.
+        # Built before acquiring, so a replay that needs an account (upload or live tool) is
+        # not handed to a guest.
         fallback_client = await pool.acquire(
             require_account=bool(fallback_files)
             or len(fallback_input) > _effective_max_chars_per_request(temporary)
+            or tool is not None
         )
         fallback_session = fallback_client.start_chat(
             model=fallback_client.usable_model(resolved_model)
@@ -1242,6 +1306,9 @@ async def _send_with_internal_fallback(
             files=list(fallback_files),
             stream=stream,
             temporary=temporary,
+            thinking_level=thinking_level,
+            tool=tool,
+            image_options=image_options,
         )
         return output, fallback_session, fallback_client, full_prepared_messages
 
@@ -1388,7 +1455,7 @@ def _sse_error(
     way left to tell a client the stream ended on purpose rather than being cut off.
     """
     payload = {"error": {"message": message, "type": error_type, "param": param, "code": code}}
-    return f"data: {orjson.dumps(payload).decode('utf-8')}\n\ndata: [DONE]\n\n"
+    return f"data: {msgspec.json.encode(payload).decode('utf-8')}\n\ndata: [DONE]\n\n"
 
 
 def _create_real_streaming_response(
@@ -1450,7 +1517,7 @@ def _create_real_streaming_response(
                 "choices": [{"index": 0, **delta_content}],
                 **fields,
             }
-            return f"data: {orjson.dumps(data).decode('utf-8')}\n\n"
+            return f"data: {msgspec.json.encode(data).decode('utf-8')}\n\n"
 
         try:
             try:
@@ -1734,7 +1801,7 @@ def _create_responses_real_streaming_response(
             nonlocal seq
             data["sequence_number"] = seq
             seq += 1
-            return f"event: {etype}\ndata: {orjson.dumps(data).decode()}\n\n"
+            return f"event: {etype}\ndata: {msgspec.json.encode(data).decode()}\n\n"
 
         media_tasks = []
         seen_media_urls = set()
@@ -2931,7 +2998,10 @@ async def create_response(
                     image_tools.append(ImageGeneration.model_validate(t))
 
     if ignored_image_options := {
-        name for image_tool in image_tools for name in image_tool.model_fields_set if name != "type"
+        name
+        for image_tool in image_tools
+        for name in image_tool.model_fields_set
+        if name not in {"type", "size"}
     }:
         logger.debug(
             "Ignoring image-generation option(s) unsupported by the Gemini Web upstream: "
@@ -2945,12 +3015,9 @@ async def create_response(
     ):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=choice_error)
 
-    img_instr = build_image_generation_instruction(
-        image_tools,
-        request.tool_choice if isinstance(request.tool_choice, ToolChoiceTypes) else None,
+    image_tool, image_options = _responses_image_generation_options(
+        image_tools, request.tool_choice
     )
-    if img_instr:
-        extra_instr.append(img_instr)
     preface = _convert_instructions_to_app_messages(request.instructions)
     conv_messages = [*preface, *base_messages] if preface else base_messages
     model_tool_choice = (
@@ -2970,9 +3037,9 @@ async def create_response(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     use_temporary = _use_temporary_chat_mode()
-    needs_upload = _requires_upload(messages, use_temporary)
+    needs_account = _requires_upload(messages, use_temporary) or image_tool is not None
     session, client, remain, stored_conv = await _find_reusable_session(
-        db, pool, resolved_model, messages, temporary=use_temporary, require_account=needs_upload
+        db, pool, resolved_model, messages, temporary=use_temporary, require_account=needs_account
     )
     sent_prepared = messages
     to_send = messages
@@ -2994,7 +3061,7 @@ async def create_response(
         )
     else:
         try:
-            client = await pool.acquire(require_account=needs_upload)
+            client = await pool.acquire(require_account=needs_account)
             session = client.start_chat(model=client.usable_model(resolved_model))
         except Exception as e:
             logger.error(f"Error in preparing conversation: {e}")
@@ -3038,6 +3105,8 @@ async def create_response(
             tmp_dir=tmp_dir,
             stream=bool(request.stream),
             temporary=use_temporary,
+            tool=image_tool,
+            image_options=image_options,
         )
     except Exception as e:
         logger.error(f"Gemini API error: {e}")

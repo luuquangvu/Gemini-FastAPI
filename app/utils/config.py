@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import Any, Literal, cast, get_args
 
 from curl_cffi import BrowserTypeLiteral
+from gemini_webapi.types import ThinkingLevel
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic_settings import (
@@ -146,9 +147,12 @@ class GeminiConfig(BaseModel):
         default=900, ge=30, description="Inactivity delay in seconds before auto-closing"
     )
     verbose: bool = Field(True, description="Enable verbose logging for Gemini API requests")
-    extended_thinking: bool = Field(
-        default=False,
-        description="Enable Gemini extended thinking mode for message generation",
+    thinking_level: ThinkingLevel | None = Field(
+        default=None,
+        description=(
+            "Gemini reasoning depth: 'auto' (default, send no thinking_level), "
+            "'low', 'medium', or 'high'"
+        ),
     )
     max_chars_per_request: int = Field(
         default=1_000_000,
@@ -200,6 +204,17 @@ class GeminiConfig(BaseModel):
         le=120,
         description="Timeout in seconds for server-side URL image fetches",
     )
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _normalize_thinking_level(cls, value: Any) -> Any:
+        """Accept names case-insensitively; treat auto/blank as no explicit thinking level."""
+        if not isinstance(value, str):
+            return value
+        normalized = value.strip().lower()
+        if not normalized or normalized == "auto":
+            return None
+        return normalized
 
 
 class CORSConfig(BaseModel):

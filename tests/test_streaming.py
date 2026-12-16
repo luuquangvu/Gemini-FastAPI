@@ -8,7 +8,7 @@ import asyncio
 from types import SimpleNamespace
 from typing import Any, cast
 
-import orjson
+import msgspec
 import pytest
 from gemini_webapi.types import Candidate, ModelOutput, WebImage
 
@@ -102,7 +102,7 @@ def _collect(db, stream, *, structured_requirement=None, tool_choice=None) -> li
 
 def _payloads(frames: list[str]) -> list[dict]:
     return [
-        orjson.loads(line[len("data: ") :])
+        msgspec.json.decode(line[len("data: ") :])
         for frame in frames
         for line in frame.strip().splitlines()
         if line.startswith("data: ") and line != "data: [DONE]"

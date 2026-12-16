@@ -7,7 +7,7 @@ singleton or the configured data directory.
 from datetime import datetime, timedelta
 
 import lmdb
-import orjson
+import msgspec
 import pytest
 
 from app.models.core import AppContentItem, AppMessage
@@ -183,7 +183,9 @@ def test_retention_keeps_a_conversation_that_is_still_in_use(store):
     conv.created_at = datetime.now() - timedelta(days=90)
     conv.updated_at = datetime.now()
     with store._get_transaction(write=True) as txn:
-        txn.put(key.encode("utf-8"), orjson.dumps(conv.model_dump(mode="json")), overwrite=True)
+        txn.put(
+            key.encode("utf-8"), msgspec.json.encode(conv.model_dump(mode="json")), overwrite=True
+        )
 
     assert store.cleanup_before(datetime.now() - timedelta(days=14)) == 0
     assert store.find(MODEL, messages) is not None
@@ -263,7 +265,9 @@ def test_auto_delete_conversation_is_collected_for_remote_deletion(store):
     conv.created_at = datetime.now() - timedelta(hours=25)
     conv.updated_at = datetime.now() - timedelta(hours=25)
     with store._get_transaction(write=True) as txn:
-        txn.put(key.encode("utf-8"), orjson.dumps(conv.model_dump(mode="json")), overwrite=True)
+        txn.put(
+            key.encode("utf-8"), msgspec.json.encode(conv.model_dump(mode="json")), overwrite=True
+        )
 
     removed, remote_deletions = store.cleanup_expired(auto_delete_ttl=86400)
     assert removed == 1
@@ -290,7 +294,9 @@ def test_normal_conversation_is_not_collected_for_remote_deletion(store):
     conv.created_at = datetime.now() - timedelta(days=20)
     conv.updated_at = datetime.now() - timedelta(days=20)
     with store._get_transaction(write=True) as txn:
-        txn.put(key.encode("utf-8"), orjson.dumps(conv.model_dump(mode="json")), overwrite=True)
+        txn.put(
+            key.encode("utf-8"), msgspec.json.encode(conv.model_dump(mode="json")), overwrite=True
+        )
 
     removed, remote_deletions = store.cleanup_expired(retention_days=14)
     assert removed == 1
@@ -320,7 +326,9 @@ def test_multi_turn_auto_delete_does_not_remotely_delete_cid_if_newer_turn_is_ac
     conv1.updated_at = datetime.now() - timedelta(hours=25)
     key1 = _hash_conversation(CLIENT_ID, MODEL, turn1)
     with store._get_transaction(write=True) as txn:
-        txn.put(key1.encode("utf-8"), orjson.dumps(conv1.model_dump(mode="json")), overwrite=True)
+        txn.put(
+            key1.encode("utf-8"), msgspec.json.encode(conv1.model_dump(mode="json")), overwrite=True
+        )
 
     # First cleanup: turn 1 expires, but turn 2 is active with the same cid
     removed, remote_deletions = store.cleanup_expired(auto_delete_ttl=86400)
@@ -335,7 +343,9 @@ def test_multi_turn_auto_delete_does_not_remotely_delete_cid_if_newer_turn_is_ac
     conv2.updated_at = datetime.now() - timedelta(hours=25)
     key2 = _hash_conversation(CLIENT_ID, MODEL, turn2)
     with store._get_transaction(write=True) as txn:
-        txn.put(key2.encode("utf-8"), orjson.dumps(conv2.model_dump(mode="json")), overwrite=True)
+        txn.put(
+            key2.encode("utf-8"), msgspec.json.encode(conv2.model_dump(mode="json")), overwrite=True
+        )
 
     # Second cleanup: turn 2 expires, no active conversations remain for cid
     removed2, remote_deletions2 = store.cleanup_expired(auto_delete_ttl=86400)
@@ -363,7 +373,9 @@ def test_pending_deletions_persisted_and_acknowledged(store):
     assert conv is not None
     conv.updated_at = datetime.now() - timedelta(hours=25)
     with store._get_transaction(write=True) as txn:
-        txn.put(key.encode("utf-8"), orjson.dumps(conv.model_dump(mode="json")), overwrite=True)
+        txn.put(
+            key.encode("utf-8"), msgspec.json.encode(conv.model_dump(mode="json")), overwrite=True
+        )
 
     # First cleanup stages it in pending deletions
     removed, remote_deletions = store.cleanup_expired(auto_delete_ttl=86400)
@@ -413,7 +425,11 @@ def test_legacy_conversation_without_chat_mode_is_not_remotely_deleted(store):
         # Age it beyond auto_delete_ttl (25h) but within retention_days (14d)
         conv.updated_at = datetime.now() - timedelta(hours=25)
         with store._get_transaction(write=True) as txn:
-            txn.put(key.encode("utf-8"), orjson.dumps(conv.model_dump(mode="json")), overwrite=True)
+            txn.put(
+                key.encode("utf-8"),
+                msgspec.json.encode(conv.model_dump(mode="json")),
+                overwrite=True,
+            )
 
         removed, remote_deletions = store.cleanup_expired(retention_days=14, auto_delete_ttl=86400)
         assert removed == 0
@@ -447,7 +463,9 @@ def test_ephemeral_guest_conversation_is_not_staged_for_remote_deletion(store):
     # Age it beyond auto_delete_ttl (25h)
     conv.updated_at = datetime.now() - timedelta(hours=25)
     with store._get_transaction(write=True) as txn:
-        txn.put(key.encode("utf-8"), orjson.dumps(conv.model_dump(mode="json")), overwrite=True)
+        txn.put(
+            key.encode("utf-8"), msgspec.json.encode(conv.model_dump(mode="json")), overwrite=True
+        )
 
     removed, remote_deletions = store.cleanup_expired(auto_delete_ttl=86400)
     # The record should be removed from LMDB, but NOT staged for Google remote deletion
@@ -480,7 +498,9 @@ def test_ephemeral_temporary_conversation_is_not_staged_for_remote_deletion(stor
 
     conv.updated_at = datetime.now() - timedelta(hours=25)
     with store._get_transaction(write=True) as txn:
-        txn.put(key.encode("utf-8"), orjson.dumps(conv.model_dump(mode="json")), overwrite=True)
+        txn.put(
+            key.encode("utf-8"), msgspec.json.encode(conv.model_dump(mode="json")), overwrite=True
+        )
 
     removed, remote_deletions = store.cleanup_expired(auto_delete_ttl=86400)
     assert removed == 1

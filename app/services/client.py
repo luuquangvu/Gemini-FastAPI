@@ -1,13 +1,23 @@
 """GeminiClient wrapper providing connection management and message formatting."""
 
 import io
+from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 from typing import Any
 
-import orjson
-from gemini_webapi import GeminiClient
+import msgspec
+from gemini_webapi import ChatSession, GeminiClient, ModelOutput
 from gemini_webapi.constants import AccountStatus
-from gemini_webapi.types import AvailableModel
+from gemini_webapi.exceptions import AuthError
+from gemini_webapi.types import (
+    AvailableModel,
+    ImageOptions,
+    MediaTool,
+    MusicOptions,
+    Skill,
+    ThinkingLevel,
+    VideoOptions,
+)
 from loguru import logger
 
 from app.models import AppMessage
@@ -75,6 +85,84 @@ class GeminiClientWrapper(GeminiClient):
             f"GeminiClient {self.id}: Google no longer accepts its cookies; serving as a "
             "guest, without history, uploads or model choice."
         )
+
+    def _mark_unauthenticated(self) -> None:
+        """Reconcile wrapper state when the live transport rejects cookies mid-flight."""
+        if self.account_status == AccountStatus.UNAUTHENTICATED:
+            return
+        self.account_status = AccountStatus.UNAUTHENTICATED
+        self._warn_if_guest()
+
+    async def generate_content(
+        self,
+        prompt: str,
+        files: list[str | Path | bytes | io.BytesIO] | None = None,
+        model: AvailableModel | str | None = None,
+        skills: Skill | str | Sequence[Skill | str] | None = None,
+        chat: ChatSession | None = None,
+        temporary: bool = False,
+        thinking_level: ThinkingLevel | str | None = None,
+        tool: MediaTool | str | Sequence[MediaTool | str] | None = None,
+        image_options: ImageOptions | dict[str, Any] | None = None,
+        video_options: VideoOptions | dict[str, Any] | None = None,
+        music_options: MusicOptions | dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> ModelOutput:
+        """Generate content, marking the client signed out if its cookies are rejected."""
+        try:
+            return await super().generate_content(
+                prompt=prompt,
+                files=files,
+                model=model,
+                skills=skills,
+                chat=chat,
+                temporary=temporary,
+                thinking_level=thinking_level,
+                tool=tool,
+                image_options=image_options,
+                video_options=video_options,
+                music_options=music_options,
+                **kwargs,
+            )
+        except AuthError:
+            self._mark_unauthenticated()
+            raise
+
+    async def generate_content_stream(
+        self,
+        prompt: str,
+        files: list[str | Path | bytes | io.BytesIO] | None = None,
+        model: AvailableModel | str | None = None,
+        skills: Skill | str | Sequence[Skill | str] | None = None,
+        chat: ChatSession | None = None,
+        temporary: bool = False,
+        thinking_level: ThinkingLevel | str | None = None,
+        tool: MediaTool | str | Sequence[MediaTool | str] | None = None,
+        image_options: ImageOptions | dict[str, Any] | None = None,
+        video_options: VideoOptions | dict[str, Any] | None = None,
+        music_options: MusicOptions | dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> AsyncGenerator[ModelOutput]:
+        """Stream content, marking the client signed out if its cookies are rejected."""
+        try:
+            async for output in super().generate_content_stream(
+                prompt=prompt,
+                files=files,
+                model=model,
+                skills=skills,
+                chat=chat,
+                temporary=temporary,
+                thinking_level=thinking_level,
+                tool=tool,
+                image_options=image_options,
+                video_options=video_options,
+                music_options=music_options,
+                **kwargs,
+            ):
+                yield output
+        except AuthError:
+            self._mark_unauthenticated()
+            raise
 
     def running(self) -> bool:
         """Return whether the underlying client is currently running."""
@@ -219,16 +307,18 @@ class GeminiClientWrapper(GeminiClient):
             formatted_params = ""
             if params_text:
                 try:
-                    parsed_params = orjson.loads(params_text)
+                    parsed_params = msgspec.json.decode(params_text)
                     if isinstance(parsed_params, dict):
                         for k, v in parsed_params.items():
-                            val_str = v if isinstance(v, str) else orjson.dumps(v).decode("utf-8")
+                            val_str = (
+                                v if isinstance(v, str) else msgspec.json.encode(v).decode("utf-8")
+                            )
                             formatted_params += (
                                 f"[CallParameter:{k}]\n```\n{val_str}\n```\n[/CallParameter]\n"
                             )
                     else:
                         formatted_params += f"```\n{params_text}\n```\n"
-                except orjson.JSONDecodeError:
+                except msgspec.DecodeError:
                     formatted_params += f"```\n{params_text}\n```\n"
 
             tool_blocks.append(f"[Call:{call.function.name}]\n{formatted_params}[/Call]")

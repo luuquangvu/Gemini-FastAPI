@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Self, cast
 
 import lmdb
-import orjson
+import msgspec
 from lmdb import Environment, Error, Transaction
 from loguru import logger
 
@@ -50,7 +50,7 @@ def _parse_pending_val(val_bytes: bytes) -> tuple[str, int]:
     val_str = val_bytes.decode("utf-8")
     if val_str.startswith("{"):
         with suppress(Exception):
-            data = orjson.loads(val_bytes)
+            data = msgspec.json.decode(val_bytes)
             return data.get("client_id", ""), data.get("attempts", 0)
     return val_str, 0
 
@@ -123,9 +123,9 @@ def _hash_message(message: AppMessage, fuzzy: bool = False) -> str:
             args = tc.function.arguments
             name = tc.function.name
             try:
-                parsed = orjson.loads(args)
-                canon_args = orjson.dumps(parsed, option=orjson.OPT_SORT_KEYS).decode("utf-8")
-            except orjson.JSONDecodeError:
+                parsed = msgspec.json.decode(args)
+                canon_args = msgspec.json.encode(parsed, order="sorted").decode("utf-8")
+            except msgspec.DecodeError:
                 canon_args = args
 
             calls_data.append(
@@ -139,7 +139,7 @@ def _hash_message(message: AppMessage, fuzzy: bool = False) -> str:
     else:
         core_data["tool_calls"] = None
 
-    message_bytes = orjson.dumps(core_data, option=orjson.OPT_SORT_KEYS)
+    message_bytes = msgspec.json.encode(core_data, order="sorted")
     return hashlib.sha256(message_bytes).hexdigest()
 
 
@@ -282,8 +282,8 @@ class LMDBConversationStore(metaclass=Singleton):
             return []
         data = bytes(data)
         if data.startswith(b"["):
-            with suppress(orjson.JSONDecodeError):
-                val = orjson.loads(data)
+            with suppress(msgspec.DecodeError):
+                val = msgspec.json.decode(data)
                 if isinstance(val, list):
                     return [str(v) for v in val]
         try:
@@ -298,7 +298,7 @@ class LMDBConversationStore(metaclass=Singleton):
         keys = self._decode_index_value(existing) if existing else []
         if storage_key not in keys:
             keys.append(storage_key)
-            txn.put(idx_key, orjson.dumps(keys))
+            txn.put(idx_key, msgspec.json.encode(keys))
 
     def _remove_from_index(self, txn: Transaction, prefix: str, hash_val: str, storage_key: str):
         """Remove a specific storage key from the index for a given hash."""
@@ -310,7 +310,7 @@ class LMDBConversationStore(metaclass=Singleton):
         if storage_key in keys:
             keys.remove(storage_key)
             if keys:
-                txn.put(idx_key, orjson.dumps(keys))
+                txn.put(idx_key, msgspec.json.encode(keys))
             else:
                 txn.delete(idx_key)
 
@@ -359,7 +359,7 @@ class LMDBConversationStore(metaclass=Singleton):
             conv.created_at = now
         conv.updated_at = now
 
-        value = orjson.dumps(conv.model_dump(mode="json"))
+        value = msgspec.json.encode(conv.model_dump(mode="json"))
 
         try:
             with self._get_transaction(write=True) as txn:
@@ -392,7 +392,7 @@ class LMDBConversationStore(metaclass=Singleton):
         try:
             with self._get_transaction(write=False) as txn:
                 return self._get_messages_from_database(txn, key)
-        except (Error, orjson.JSONDecodeError) as e:
+        except (Error, msgspec.DecodeError) as e:
             logger.error(f"Failed to retrieve/parse messages with key {key[:12]}: {e}")
             return None
         except Exception as e:
@@ -405,7 +405,7 @@ class LMDBConversationStore(metaclass=Singleton):
         if not data:
             return None
 
-        storage_data = orjson.loads(data)
+        storage_data = msgspec.json.decode(data)
         conv = ConversationInStore.model_validate(storage_data)
 
         logger.debug(f"Retrieved {len(conv.messages)} messages with key: {key[:12]}")
@@ -513,7 +513,7 @@ class LMDBConversationStore(metaclass=Singleton):
         try:
             with self._get_transaction(write=True) as txn:
                 return self._delete_messages_from_database(txn, key)
-        except (Error, orjson.JSONDecodeError) as e:
+        except (Error, msgspec.DecodeError) as e:
             logger.error(f"Failed to delete messages with key {key[:12]}: {e}")
             return None
 
@@ -522,7 +522,7 @@ class LMDBConversationStore(metaclass=Singleton):
         if not data:
             return None
 
-        storage_data = orjson.loads(data)
+        storage_data = msgspec.json.decode(data)
         conv = ConversationInStore.model_validate(storage_data)
         message_hash = _hash_conversation(conv.client_id, conv.model, conv.messages)
         fuzzy_hash = _hash_conversation(conv.client_id, conv.model, conv.messages, fuzzy=True)
@@ -661,7 +661,7 @@ class LMDBConversationStore(metaclass=Singleton):
                     )
                     return True
                 data = {"client_id": client_id, "attempts": attempts}
-                txn.put(key, orjson.dumps(data))
+                txn.put(key, msgspec.json.encode(data))
                 return False
         except Error as e:
             logger.error(f"Failed to update pending deletion for {cid}: {e}")
@@ -677,7 +677,7 @@ class LMDBConversationStore(metaclass=Singleton):
                     if self._is_internal_key(key_str):
                         continue
                     try:
-                        storage_data = orjson.loads(value_bytes)
+                        storage_data = msgspec.json.decode(value_bytes)
                         if storage_data.get("chat_mode") == ChatMode.AUTO_DELETE:
                             return True
                     except Exception:
@@ -751,7 +751,7 @@ class LMDBConversationStore(metaclass=Singleton):
                         continue
 
                     try:
-                        storage_data = orjson.loads(value_bytes)
+                        storage_data = msgspec.json.decode(value_bytes)
                         ts_raw = storage_data.get("updated_at") or storage_data.get("created_at")
                         timestamp = _parse_timestamp(ts_raw)
                         if not timestamp:
@@ -769,7 +769,7 @@ class LMDBConversationStore(metaclass=Singleton):
                         else:
                             if cid:
                                 active_cids.add(cid)
-                    except (orjson.JSONDecodeError, Exception) as exc:
+                    except Exception as exc:
                         logger.warning(f"Failed to decode record for key {key_str}: {exc}")
                         continue
         except Error as exc:

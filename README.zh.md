@@ -22,13 +22,54 @@
 
 **如需 Docker 部署，请参见下方 [Docker 部署](#docker-部署) 部分。**
 
+### Gemini 凭据（Cookie 请求头）
+
+> [!WARNING]
+> 请妥善保管这些凭据，切勿提交到版本控制。这些 Cookie 可访问你的 Google 账号。
+
+<!-- 使用注释将凭据警告分隔为独立的引用块（markdownlint MD028）。 -->
+
+> [!WARNING]
+> **会话稳定性**：如果 Cookie 频繁过期，请使用 Firefox 提取 Cookie。较新的 Chromium 内核浏览器版本使用“设备绑定会话凭据”（Device Bound Session Credentials），虽然提高了安全性，但会使 Cookie 仅在几小时内有效且无法续期。
+
+使用 Gemini-FastAPI 需复制已登录请求的**完整 `Cookie` 请求头的值**：
+
+1. 在无痕/隐私窗口打开 [Gemini](https://gemini.google.com/) 并登录
+2. 打开开发者工具（F12）
+3. 打开 **Network** 并刷新页面，选择任意发往 `gemini.google.com` 的请求
+4. 在 **Request Headers** 中复制 **`Cookie` 请求头的完整值**——即完整的
+   `name=value; name2=value2; ...` 字符串，包含该请求中的所有 Cookie。
+5. **复制完成后立即关闭浏览器窗口（以及无痕/隐私会话）。** 若保持该已登录浏览器开着，Google
+   可能会在后台轮换 `__Secure-1PSIDTS` 等 Cookie，导致复制出的 `Cookie` 请求头失效并触发认证错误。
+   建议使用单独的无痕/隐私会话提取 Cookie，并在复制后立刻关闭。
+
+> [!IMPORTANT]
+> **不要**只复制某个 Cookie 键对应的值，也**不要**只复制配置示例里列出的那几个 Cookie 名称。
+> `cookies` 配置项需要的是**整个原始 `Cookie` 请求头的值**，包含已登录请求中的全部 Cookie。
+> 其中必须包含 `__Secure-1PSID`；实时 `processSession` 传输还需要 `__Secure-1PSIDTS`、
+> `SAPISID` / `__Secure-1PAPISID` 以及完整的已登录 Google Cookie 集合，用于请求签名与 BotGuard。
+
+没有有效 Cookie 的客户端会以访客身份运行：没有历史记录、无法上传文件，也不能选择模型。
+若 Google 拒绝了某个客户端的 Cookie，该客户端会在警告后回退为访客。刷新后的 Cookie 保存在
+`GEMINI_COOKIE_PATH`（默认在临时目录下，Docker 镜像中为 `/app/cache`），请确保该目录可写并在
+重启之间持久化。
+
+> [!IMPORTANT]
+> **请开启 [Gemini Apps 应用活动](https://myactivity.google.com/product/gemini)** 以确保稳定的会话持久化。
+>
+> 虽然在没有开启该设置的情况下，连续的聊天过程可能暂时正常，但任何瞬时错误、TLS 会话重启或服务器重启都可能导致 Google 端过期的会话元数据。如果该设置被禁用，模型将 **完全丢失多轮对话的上下文**，导致即使本地 LMDB 中存有历史记录，旧对话也将无法继续。
+
 ### 前置条件
 
 - Python >= 3.14
+- Node.js >= 20 与 `playwright-core`（Gemini 网页端的 `processSession` 传输依赖 BotGuard Node sidecar）
+- 已安装 Google Chrome 或 Chromium（或通过 `GEMINI_BOTGUARD_CHROME` 指定可执行文件路径）
 - 拥有网页版 Gemini 访问权限的 Google 账号 (开启 **[Gemini Apps 应用活动](https://myactivity.google.com/product/gemini)** 以获得最佳会话持久化体验)
-- 已登录 Gemini 网页会话的 `Cookie` 请求头（必须包含 `__Secure-1PSID`）
+- 从已登录 Gemini 网页会话复制出的**完整 `Cookie` 请求头的值**；参见 [Gemini 凭据](#gemini-凭据cookie-请求头)
 
 ### 安装
+
+Python 依赖与 Node.js BotGuard sidecar 依赖需要各安装一次。
 
 #### 使用 uv (推荐)
 
@@ -36,6 +77,7 @@
 git clone https://github.com/Nativu5/Gemini-FastAPI.git
 cd Gemini-FastAPI
 uv sync
+npm ci --omit=dev
 ```
 
 #### 使用 pip
@@ -44,7 +86,21 @@ uv sync
 git clone https://github.com/Nativu5/Gemini-FastAPI.git
 cd Gemini-FastAPI
 pip install -e .
+npm ci --omit=dev
 ```
+
+`npm ci --omit=dev` 会安装 `playwright-core`。如果该目录不在 Node 的默认模块解析路径上，请将
+sidecar 指向本地 `node_modules` 目录（也支持包含 `node_modules` 的项目根目录）：
+
+```bash
+export GEMINI_BOTGUARD_NODE_PATH="$PWD/node_modules"
+# 可选：当 Chrome/Chromium 不在标准位置时指定
+# export GEMINI_BOTGUARD_CHROME=/usr/bin/chromium
+```
+
+如果系统未安装 Chrome/Chromium，可执行 `npx playwright-core install chromium` 安装 Playwright
+浏览器（Linux 上可能还需 `npx playwright-core install-deps chromium`）。默认使用无头模式；若
+BotGuard 拒绝纯无头模式，可配合 `xvfb-run -a` 并设置 `GEMINI_BOTGUARD_HEADLESS=false`。
 
 ### 配置
 
@@ -54,8 +110,10 @@ pip install -e .
 gemini:
   clients:
     - id: "client-a"
-      # 从已登录浏览器发往 gemini.google.com 的请求中复制的 Cookie 请求头
-      cookies: "__Secure-1PSID=YOUR_SECURE_1PSID_HERE; __Secure-1PSIDTS=YOUR_SECURE_1PSIDTS_HERE; SID=YOUR_SID_HERE"
+      # 重要：粘贴从已登录浏览器请求中复制出的完整 `Cookie` 请求头的值：
+      #   "name=value; name2=value2; ..."（包含全部 Cookie，而不是仅复制某个 cookie 的值，
+      #   也不是只复制文档示例里出现的几个键；必须包含 SAPISID 与 __Secure-1PAPISID 等）。
+      cookies: "<在此粘贴从开发者工具复制的完整 Cookie 请求头的值>"
       proxy: null # 可选代理 URL (null/空值则保持直连)
       impersonate: null # 可选浏览器指纹模拟 (null 则使用库的默认值)
 ```
@@ -94,9 +152,9 @@ python run.py
     Schema 验证；`json_object`（JSON 模式）只要求回复能解析为 JSON；`text` 为默认值，不作限制。
 - **`POST /v1/images/generations`**: 兼容 OpenAI 的图片生成接口。
   - **模型选择**: 省略 `model` 时使用各 Gemini 账户自身的默认模型；指定任何客户端上不可用的模型将返回 `400`，而不会静默切换模型。
-  - **提示词与比例**: 支持自然语言生图提示词，通过 `size` 支持比例设置（如 `1:1`, `16:9`, `9:16`, `1024x1024` 等）。
+  - **提示词与比例**: 使用 Gemini 实时图像生成工具标志，并通过原生比例选项设置 `size`（支持 `1:1`, `16:9`, `9:16`, `4:3`, `3:4`，以及映射到这些比例的常见 OpenAI 尺寸）。
   - **输出格式**: 支持返回 `b64_json` 或携带令牌验证的 `url`。
-  - **画质选择**: 支持通过 `quality` 设置分辨率/画质（`1k`, `2k`, `4k`, `auto`）。
+  - **画质选择**: 支持通过 `quality` 设置分辨率/画质提示（`1k`, `2k`, `4k`, `auto`）。
 
 ### 高级接口
 
@@ -123,10 +181,13 @@ Schema 的强制程度与 OpenAI 自身的承诺保持一致：`strict: true` �
 而非逐步下发。Gemini 原生接口的 `responseMimeType: application/json` 同样适用。
 
 Gemini 网页端未暴露的生成控制项，例如 `temperature`、`top_p`、最大输出 Token 数、
-`parallel_tool_calls`、Gemini `generationConfig` 字段及安全设置，仍会被接受，但无法影响上游生成。
+`parallel_tool_calls`、大多数 Gemini `generationConfig` 字段及安全设置，仍会被接受，但无法影响上游生成。
 服务会忽略这些已识别选项并写入调试日志。只有格式错误的输入，或本服务完全无法解析的内容
 （例如无法解析的 Files API ID、`cachedContent` 句柄）才会被拒绝——静默丢弃这类内容会改变
 模型实际回答的问题。未知字段遵循 Pydantic 的默认忽略行为。
+`generationConfig.thinkingConfig.thinkingLevel`（`LOW`、`MEDIUM` 或 `HIGH`）与配置项
+`gemini.thinking_level`（默认 `auto`，或 `low`、`medium`、`high`）会转发给实时思考等级控制。
+`auto`（或 `null`）不会发送 `thinking_level` 选项，交由 Gemini 自行决定。
 
 在 Gemini 接口上，`generationConfig.responseSchema` 属于 OpenAPI 3.0 子集（大写类型名、
 `nullable`），使用前会转换为 JSON Schema；`responseJsonSchema` 本身就是 JSON Schema，按其
@@ -147,11 +208,22 @@ Gemini 网页端未暴露的生成控制项，例如 `temperature`、`top_p`、�
 
 ### 本地构建镜像
 
-容器相关文件位于 [`docker/`](docker/)。请在仓库根目录执行构建，以确保应用源码仍位于构建上下文中：
+容器相关文件位于 [`docker/`](docker/)。请在仓库根目录执行构建，以确保应用源码、`package.json`
+与 `package-lock.json` 均位于构建上下文中：
 
 ```bash
 docker build -f docker/Dockerfile -t gemini-fastapi .
 ```
+
+镜像会安装 Node.js、Google Chrome（含共享库）、`playwright-core`、Xvfb/xauth 与 Python 依赖，并默认设置
+`GEMINI_BOTGUARD_NODE_PATH=/app/node_modules`、`GEMINI_BOTGUARD_CHROME=/usr/bin/google-chrome-stable` 与
+`GEMINI_COOKIE_PATH=/app/cache`。入口脚本会在未设置 `DISPLAY` 且未强制仅无头模式时自动用
+`xvfb-run` 包装容器命令，因此默认 `GEMINI_BOTGUARD_HEADLESS=auto` 会先尝试无头 Chrome；若
+BotGuard 拒绝无头模式，会自动回退到 Xvfb 下的有头 Chrome。
+
+- 设置 `GEMINI_BOTGUARD_HEADLESS=true` 可强制仅无头模式（不启动 Xvfb）。
+- 设置 `GEMINI_BOTGUARD_HEADLESS=false` 可在自动 Xvfb 显示下强制有头模式。
+- 若已存在 `DISPLAY`，脚本会保持原样并跳过自动 `xvfb-run` 包装。
 
 ### 直接运行
 
@@ -161,15 +233,15 @@ docker run -p 8000:8000 \
   -v $(pwd)/cache:/app/cache \
   -e CONFIG_SERVER__API_KEY="your-api-key-here" \
   -e CONFIG_GEMINI__CLIENTS__0__ID="client-a" \
-  -e CONFIG_GEMINI__CLIENTS__0__COOKIES="__Secure-1PSID=your-secure-1psid; __Secure-1PSIDTS=your-secure-1psidts; SID=your-sid" \
+  -e CONFIG_GEMINI__CLIENTS__0__COOKIES="<在此粘贴完整 Cookie 请求头的值>" \
   -e GEMINI_COOKIE_PATH="/app/cache" \
-  ghcr.io/nativu5/gemini-fastapi
+  ghcr.io/luuquangvu/gemini-fastapi:latest
 ```
 
 > [!TIP]
 > 需要代理时可添加 `CONFIG_GEMINI__CLIENTS__0__PROXY`；省略该变量将保持直连。
 >
-> `GEMINI_COOKIE_PATH` 指定容器内保存刷新后 Cookie 的目录。将其挂载（例如 `-v $(pwd)/cache:/app/cache`）可以在容器重建或重启后保留这些 Cookie，避免频繁重新认证。
+> `GEMINI_COOKIE_PATH` 指定容器内保存刷新后 Cookie 的目录。将其挂载（例如 `-v $(pwd)/cache:/app/cache`）可以在容器重建或重启后保留这些 Cookie，避免频繁重新认证。镜像已内置 BotGuard 所需的 Node.js、Google Chrome 与 `playwright-core`；仅在覆盖内置路径时才需要设置 `GEMINI_BOTGUARD_NODE_PATH` 与 `GEMINI_BOTGUARD_CHROME`。
 
 ### 使用 Docker Compose
 
@@ -178,9 +250,10 @@ docker run -p 8000:8000 \
 ```yaml
 services:
   gemini-fastapi:
-    image: ghcr.io/nativu5/gemini-fastapi:latest
+    image: ghcr.io/luuquangvu/gemini-fastapi:latest
     ports:
       - "8000:8000"
+    shm_size: "1gb" # 为 Chrome BotGuard sidecar 提供更充足的 /dev/shm
     volumes:
       # - ./config:/app/config  # Uncomment to use a custom config file
       # - ./certs:/app/certs    # Uncomment to enable HTTPS with your certs
@@ -191,6 +264,8 @@ services:
       - CONFIG_SERVER__PORT=8000
       - CONFIG_SERVER__API_KEY=${API_KEY}
       - CONFIG_GEMINI__CLIENTS__0__ID=client-a
+      # COOKIES 必须是完整的 Cookie 请求头的值（"name=value; name2=value2; ..."），
+      # 从已登录请求中整段复制，而不是只复制某个 cookie 的值。
       - CONFIG_GEMINI__CLIENTS__0__COOKIES=${COOKIES}
       - GEMINI_COOKIE_PATH=/app/cache # must match the cache volume mount above
     restart: on-failure:3 # Avoid retrying too many times
@@ -234,7 +309,9 @@ export CONFIG_SERVER__API_KEY="your-secure-api-key"
 
 # 覆盖 Client 0 的用户凭据
 export CONFIG_GEMINI__CLIENTS__0__ID="client-a"
-export CONFIG_GEMINI__CLIENTS__0__COOKIES="__Secure-1PSID=your-secure-1psid; __Secure-1PSIDTS=your-secure-1psidts; SID=your-sid"
+# 粘贴从浏览器复制的完整 Cookie 请求头的值（"name=value; name2=value2; ..."），
+# 包含全部 Cookie（不要只复制某个 cookie 的值或示例中出现的键）。
+export CONFIG_GEMINI__CLIENTS__0__COOKIES="<在此粘贴完整 Cookie 请求头的值>"
 
 # 覆盖 Client 0 的代理设置
 export CONFIG_GEMINI__CLIENTS__0__PROXY="socks5://127.0.0.1:1080"
@@ -261,31 +338,6 @@ Gemini API 的兼容性限制，也不代表 Gemini 网页端的容量。通过�
 
 会话在保存时会绑定创建它的客户端 ID。请在配置中保持这些 `id` 值稳定，
 这样在更新 Cookie 列表时依然可以复用旧会话。
-
-### Gemini 凭据
-
-> [!WARNING]
-> 请妥善保管这些凭据，切勿提交到版本控制。这些 Cookie 可访问你的 Google 账号。
-
-<!-- 使用注释将凭据警告分隔为独立的引用块（markdownlint MD028）。 -->
-
-> [!WARNING]
-> **会话稳定性**：如果 Cookie 频繁过期，请使用 Firefox 提取 Cookie。较新的 Chromium 内核浏览器版本使用“设备绑定会话凭据”（Device Bound Session Credentials），虽然提高了安全性，但会使 Cookie 仅在几小时内有效且无法续期。
-
-使用 Gemini-FastAPI 需复制已登录请求的 `Cookie` 请求头：
-
-1. 在无痕/隐私窗口打开 [Gemini](https://gemini.google.com/) 并登录
-2. 打开开发者工具（F12）
-3. 打开 **Network** 并刷新页面，选择任意发往 `gemini.google.com` 的请求
-4. 在 **Request Headers** 中复制 `Cookie` 的值——其中必须包含 `__Secure-1PSID`
-
-没有有效 Cookie 的客户端会以访客身份运行：没有历史记录、无法上传文件，也不能选择模型。
-若 Google 拒绝了某个客户端的 Cookie，该客户端会在警告后回退为访客。
-
-> [!IMPORTANT]
-> **请开启 [Gemini Apps 应用活动](https://myactivity.google.com/product/gemini)** 以确保稳定的会话持久化。
->
-> 虽然在没有开启该设置的情况下，连续的聊天过程可能暂时正常，但任何瞬时错误、TLS 会话重启或服务器重启都可能导致 Google 端过期的会话元数据。如果该设置被禁用，模型将 **完全丢失多轮对话的上下文**，导致即使本地 LMDB 中存有历史记录，旧对话也将无法继续。
 
 ### 代理设置
 

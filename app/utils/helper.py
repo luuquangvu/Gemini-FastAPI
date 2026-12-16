@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-import orjson
+import msgspec
 import referencing
 import regex
 from curl_cffi import CurlHttpVersion, requests
@@ -35,7 +35,6 @@ from app.models import (
     AppToolCallFunction,
     ChatCompletionMessage,
     ChatCompletionNamedToolChoice,
-    ImageGeneration,
     StructuredOutputRequirement,
     ToolChoiceFunction,
     ToolChoiceTypes,
@@ -110,17 +109,6 @@ TOOL_CHOICE_REQUIRED_PROMPT = (
 )
 TOOL_CHOICE_NAMED_PROMPT = (
     "TOOL CHOICE = `{target_name}`: You MUST call `{target_name}` this turn and no other tool."
-)
-IMAGE_GENERATION_PROMPT = "\n\n".join(
-    (
-        "IMAGE PROTOCOL: Every image request MUST be answered with a generated image attachment.",
-        "A new request MUST produce a new image; an edit MUST return the edited image.",
-        "NEVER substitute text for the image: "
-        "no explanation, apology, progress note, or placeholder.",
-    )
-)
-IMAGE_GENERATION_FORCED_PROMPT = (
-    "IMAGE REQUIRED: You MUST return at least one generated image; a text-only reply is a failure."
 )
 TOOL_BLOCK_RE = re.compile(
     r"\\?\[ToolCalls\\?](.*?)\\?\[\\?/ToolCalls\\?]",
@@ -298,8 +286,8 @@ def _parse_tool_argument_value(raw_value: str, validator: Any) -> JsonValue:
         return ""
 
     try:
-        parsed = orjson.loads(value)
-    except orjson.JSONDecodeError:
+        parsed = msgspec.json.decode(value)
+    except msgspec.DecodeError:
         return value
     if (
         validator is not None
@@ -798,7 +786,7 @@ def _process_tools_internal(
                 )
             logger.warning(f"The arguments of tool call {name!r} fail its schema: {violation}")
 
-        arguments = orjson.dumps(args_dict).decode("utf-8")
+        arguments = msgspec.json.encode(args_dict).decode("utf-8")
         logger.debug(f"Successfully parsed {len(args_dict)} arguments for tool: {name}")
 
         index = len(tool_calls)
@@ -1058,8 +1046,8 @@ def canonicalize_structured_output(
     """
     candidate = strip_markdown_fence(visible_output)
     try:
-        structured_payload = orjson.loads(candidate)
-    except orjson.JSONDecodeError:
+        structured_payload = msgspec.json.decode(candidate)
+    except msgspec.DecodeError:
         logger.warning(
             "Failed to decode JSON for structured response "
             f"(schema={structured_requirement.schema_name})."
@@ -1077,7 +1065,7 @@ def canonicalize_structured_output(
         logger.warning(f"Structured response failed schema validation (schema={name}): {violation}")
         return None
 
-    canonical_output = orjson.dumps(structured_payload).decode("utf-8")
+    canonical_output = msgspec.json.encode(structured_payload).decode("utf-8")
     logger.debug(f"Structured response fulfilled (schema={name}).")
     return canonical_output
 
@@ -1207,7 +1195,7 @@ def build_tool_prompt(
             continue
         lines.append(TOOL_DESCRIPTION_PROMPT.format(name=name, description=description))
         if parameters:
-            schema_text = orjson.dumps(parameters, option=orjson.OPT_SORT_KEYS).decode("utf-8")
+            schema_text = msgspec.json.encode(parameters, order="sorted").decode("utf-8")
             lines.extend((TOOL_ARGUMENTS_SCHEMA_PROMPT, schema_text))
         else:
             lines.append(TOOL_EMPTY_ARGUMENTS_SCHEMA_PROMPT)
@@ -1224,23 +1212,33 @@ def build_tool_prompt(
     return "\n".join(lines)
 
 
-def build_image_generation_instruction(
-    tools: list[ImageGeneration] | None,
-    tool_choice: ToolChoiceTypes | None,
-) -> str | None:
-    """Construct explicit guidance so Gemini emits images when requested."""
-    has_forced_choice = tool_choice is not None and tool_choice.type == "image_generation"
-    primary = tools[0] if tools else None
+IMAGE_ASPECT_RATIOS = ("1:1", "9:16", "3:4", "4:3", "16:9")
+_IMAGE_SIZE_ASPECT_RATIOS = {
+    "1024x1024": "1:1",
+    "512x512": "1:1",
+    "2048x2048": "1:1",
+    "1792x1024": "16:9",
+    "1920x1080": "16:9",
+    "1280x720": "16:9",
+    "1024x1792": "9:16",
+    "1080x1920": "9:16",
+    "720x1280": "9:16",
+    "1024x768": "4:3",
+    "800x600": "4:3",
+    "768x1024": "3:4",
+    "600x800": "3:4",
+}
 
-    if not has_forced_choice and primary is None:
+
+def resolve_image_aspect_ratio(size: str | None) -> str | None:
+    """Map a size or OpenAI resolution string to an aspect ratio the live tool supports."""
+    if not size:
         return None
-
-    instructions = [IMAGE_GENERATION_PROMPT]
-
-    if has_forced_choice:
-        instructions.append(IMAGE_GENERATION_FORCED_PROMPT)
-
-    return "\n\n".join(instructions)
+    normalized = size.strip().lower()
+    for aspect_ratio in IMAGE_ASPECT_RATIOS:
+        if normalized == aspect_ratio:
+            return aspect_ratio
+    return _IMAGE_SIZE_ASPECT_RATIOS.get(normalized)
 
 
 def append_tool_hint_to_last_user_message(messages: list[AppMessage]) -> None:
