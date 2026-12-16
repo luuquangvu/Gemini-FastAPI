@@ -11,3 +11,4 @@ __pycache__
 .env
 config.debug.yaml
 data/
+node_modules/

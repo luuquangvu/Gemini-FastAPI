@@ -1,0 +1,14 @@
+{
+  "dependencies": {
+    "playwright-core": "^1.66.0"
+  },
+  "devDependencies": {
+    "prettier": "latest",
+    "prettier-plugin-toml": "latest"
+  },
+  "prettier": {
+    "plugins": [
+      "prettier-plugin-toml"
+    ]
+  }
+}

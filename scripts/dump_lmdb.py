@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import lmdb
-import orjson
+import msgspec
 from lmdb import Transaction
 
 
@@ -14,8 +14,8 @@ def _decode_value(value: bytes | memoryview) -> Any:
     """Decode a value from LMDB to Python data."""
     value = bytes(value)
     try:
-        return orjson.loads(value)
-    except orjson.JSONDecodeError:
+        return msgspec.json.decode(value)
+    except msgspec.DecodeError:
         return value.decode("utf-8", errors="replace")
 
 
@@ -46,7 +46,7 @@ def dump_lmdb(path: Path, keys: Iterable[str] | None = None) -> None:
         records = _dump_selected(txn, keys) if keys else _dump_all(txn)
     env.close()
 
-    print(orjson.dumps(records, option=orjson.OPT_INDENT_2).decode("utf-8"))
+    print(msgspec.json.format(msgspec.json.encode(records), indent=2).decode("utf-8"))
 
 
 def main() -> None:

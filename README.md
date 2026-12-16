@@ -22,13 +22,63 @@ Web-based Gemini models wrapped into an OpenAI-compatible API. Powered by [Hanao
 
 **For Docker deployment, see the [Docker Deployment](#docker-deployment) section below.**
 
+### Gemini Credentials (Cookie Header)
+
+> [!WARNING]
+> Keep these credentials secure and never commit them to version control. These cookies provide access to your Google account.
+
+<!-- Keeps the credential warnings as separate blockquotes (markdownlint MD028). -->
+
+> [!WARNING]
+> **Session Stability**: If cookies expire frequently, use Firefox to extract cookies. Recent versions of Chromium-based browsers use "Device Bound Session Credentials", which improves security but causes cookies to remain valid for only a few hours and prevents them from being renewed.
+
+To use Gemini-FastAPI, copy the **entire `Cookie` request header value** of a signed-in request:
+
+1. Open [Gemini](https://gemini.google.com/) in a private/incognito browser window and sign in
+2. Open Developer Tools (F12)
+3. Open **Network** and reload; select any request to `gemini.google.com`
+4. Under **Request Headers**, copy the **complete value of the `Cookie` header** — the whole
+   `name=value; name2=value2; ...` string, including every cookie from that request.
+5. **Close the browser window (and the private/incognito session) immediately after copying.**
+   If you leave that signed-in browser open, Google can rotate cookies such as
+   `__Secure-1PSIDTS` in the background, making the copied `Cookie` header stale and causing
+   authentication errors. Use a separate private/incognito session for extraction and close it
+   right away.
+
+> [!IMPORTANT]
+> Do **not** copy only the values of individual cookie keys, and do **not** copy only the cookie
+> names shown in the configuration examples. The `cookies` setting takes the **entire raw `Cookie`
+> header value**, including all cookies from the signed-in request. It must include
+> `__Secure-1PSID`; the live `processSession` transport also needs `__Secure-1PSIDTS`,
+> `SAPISID` / `__Secure-1PAPISID` and the rest of the signed-in Google cookie set for request
+> signing and BotGuard.
+
+A client without valid cookies runs as a guest: no history, no uploads and no model choice. A
+client whose cookies Google rejects falls back to guest after a warning. Refreshed cookies are
+stored in `GEMINI_COOKIE_PATH` (default under the temporary directory; `/app/cache` in the Docker
+image), so make sure that directory is writable and persisted across restarts.
+
+> [!IMPORTANT]
+> **Enable [Gemini Apps activity](https://myactivity.google.com/product/gemini)** to ensure stable conversation persistence.
+>
+> While active chat turns may work temporarily without it, any transient error, TLS session restart, or server reboot can cause Google to expire the conversation metadata. If this setting is disabled, the model will **completely lose the context of your multi-turn conversation**, making old threads unreachable even if they are stored in your local LMDB.
+
+<!-- Keeps the two callouts as separate blockquotes (markdownlint MD028). -->
+
+> [!TIP]
+> For detailed instructions, refer to the [HanaokaYuzu/Gemini-API authentication guide](https://github.com/HanaokaYuzu/Gemini-API?tab=readme-ov-file#authentication).
+
 ### Prerequisites
 
 - Python >= 3.14
+- Node.js >= 20 and `playwright-core` (the Gemini Web `processSession` transport uses a BotGuard Node sidecar)
+- Google Chrome or Chromium installed (or set `GEMINI_BOTGUARD_CHROME` to its executable path)
 - Google account with Gemini access on web (Enable **[Gemini Apps activity](https://myactivity.google.com/product/gemini)** for best conversation persistence)
-- The `Cookie` request header from a signed-in Gemini web session (it must include `__Secure-1PSID`)
+- The **entire `Cookie` request header value** copied from a signed-in Gemini web session; see [Gemini Credentials](#gemini-credentials-cookie-header)
 
 ### Installation
+
+The Python dependency and the Node.js BotGuard sidecar dependency need to be installed once.
 
 #### Using uv (Recommended)
 
@@ -36,6 +86,7 @@ Web-based Gemini models wrapped into an OpenAI-compatible API. Powered by [Hanao
 git clone https://github.com/Nativu5/Gemini-FastAPI.git
 cd Gemini-FastAPI
 uv sync
+npm ci --omit=dev
 ```
 
 #### Using pip
@@ -44,7 +95,23 @@ uv sync
 git clone https://github.com/Nativu5/Gemini-FastAPI.git
 cd Gemini-FastAPI
 pip install -e .
+npm ci --omit=dev
 ```
+
+`npm ci --omit=dev` installs `playwright-core`. Point the sidecar at the local `node_modules`
+directory if it is not on Node's default resolution path (the helper also accepts the project root
+containing `node_modules`):
+
+```bash
+export GEMINI_BOTGUARD_NODE_PATH="$PWD/node_modules"
+# Optional when Chrome/Chromium is not in a standard location:
+# export GEMINI_BOTGUARD_CHROME=/usr/bin/chromium
+```
+
+If Chrome/Chromium is not installed system-wide, install the Playwright browser build with
+`npx playwright-core install chromium` (on Linux you may also need
+`npx playwright-core install-deps chromium`). Headless mode is used by default; set
+`GEMINI_BOTGUARD_HEADLESS=false` together with `xvfb-run -a` if headless BotGuard is rejected.
 
 ### Basic Configuration
 
@@ -54,8 +121,10 @@ Edit `config/config.yaml` and provide at least one credential pair:
 gemini:
   clients:
     - id: "client-a"
-      # Cookie header copied from a signed-in browser request to gemini.google.com
-      cookies: "__Secure-1PSID=YOUR_SECURE_1PSID_HERE; __Secure-1PSIDTS=YOUR_SECURE_1PSIDTS_HERE; SID=YOUR_SID_HERE"
+      # IMPORTANT: paste the ENTIRE `Cookie` header value from the signed-in browser request:
+      #   "name=value; name2=value2; ..." (all cookies, not only individual values and not
+      #   only the example keys listed in the docs, e.g. include SAPISID and __Secure-1PAPISID).
+      cookies: "<PASTE THE COMPLETE COOKIE HEADER VALUE FROM DEVTOOLS HERE>"
       proxy: null # Optional proxy URL (null/empty keeps direct connection)
       impersonate: null # Optional browser impersonation target (null uses library default)
 ```
@@ -96,9 +165,9 @@ level so they do not prevent an otherwise representable request from running.
     reply parses as JSON; `text` is the default and imposes nothing.
 - **`POST /v1/images/generations`**: Image generation interface compatible with OpenAI clients.
   - **Model**: Omit `model` to use each Gemini account's own default model; naming a model unavailable on any client returns `400` instead of silently switching.
-  - **Prompt & Aspect Ratio**: Supports natural image generation prompts and aspect ratio configuration via `size` (e.g. `1:1`, `16:9`, `9:16`, `1024x1024`, etc.).
+  - **Prompt & Aspect Ratio**: Uses the live Gemini image-generation tool flag with native aspect-ratio options (`1:1`, `16:9`, `9:16`, `4:3`, `3:4`, or standard OpenAI sizes mapped to them).
   - **Output Formats**: Returns generated images as `b64_json` or token-authenticated `url`.
-  - **Quality**: Supports resolution/quality selection (`1k`, `2k`, `4k`, `auto`).
+  - **Quality**: Supports resolution/quality selection (`1k`, `2k`, `4k`, `auto`) as prompt guidance.
 
 ### Advanced Endpoints
 
@@ -130,10 +199,14 @@ a structured requirement is delivered as a single chunk after validation rather 
 incrementally. This applies to Gemini-native `responseMimeType: application/json` as well.
 
 Generation controls that Gemini Web does not expose—such as `temperature`, `top_p`, maximum
-output-token limits, `parallel_tool_calls`, Gemini `generationConfig` fields, and safety settings—are
-accepted but cannot affect upstream generation. They are ignored with a debug log. Only malformed
-input, or content this wrapper cannot resolve at all (an unresolved Files API ID, a `cachedContent`
-handle), is rejected—dropping those silently would change what the model is answering.
+output-token limits, `parallel_tool_calls`, most Gemini `generationConfig` fields, and safety
+settings—are accepted but cannot affect upstream generation. They are ignored with a debug log.
+Only malformed input, or content this wrapper cannot resolve at all (an unresolved Files API ID, a
+`cachedContent` handle), is rejected—dropping those silently would change what the model is
+answering. `generationConfig.thinkingConfig.thinkingLevel` (`LOW`, `MEDIUM`, or `HIGH`) and
+`gemini.thinking_level` (`auto` by default, or `low`, `medium`, `high`) are forwarded to the live
+thinking-level control. `auto` (`null`) sends no `thinking_level` option and leaves the choice to
+Gemini.
 
 On the Gemini surface, `generationConfig.responseSchema` is the OpenAPI 3.0 subset (uppercase
 type names, `nullable`) and is translated to JSON Schema before use; `responseJsonSchema` is
@@ -155,11 +228,23 @@ narrows the tool list only in the `ANY` and `VALIDATED` modes that act on it.
 
 ### Build the Image Locally
 
-Container assets live in [`docker/`](docker/). Build from the repository root so the application sources remain in the build context:
+Container assets live in [`docker/`](docker/). Build from the repository root so the application sources, `package.json` and `package-lock.json` remain in the build context:
 
 ```bash
 docker build -f docker/Dockerfile -t gemini-fastapi .
 ```
+
+The image installs Node.js, Google Chrome (with shared libraries), `playwright-core`, Xvfb/xauth
+and the Python dependencies. It configures `GEMINI_BOTGUARD_NODE_PATH=/app/node_modules`,
+`GEMINI_BOTGUARD_CHROME=/usr/bin/google-chrome-stable` and `GEMINI_COOKIE_PATH=/app/cache` by
+default. The entrypoint automatically wraps the container command with `xvfb-run` when no
+`DISPLAY` is set and headless-only mode is not forced, so the default
+`GEMINI_BOTGUARD_HEADLESS=auto` tries headless Chrome first and falls back to headful Chrome under
+Xvfb if BotGuard rejects headless mode.
+
+- Set `GEMINI_BOTGUARD_HEADLESS=true` to force headless-only mode (no Xvfb started).
+- Set `GEMINI_BOTGUARD_HEADLESS=false` to run headful-only mode under the automatic Xvfb display.
+- An existing `DISPLAY` is left untouched and the automatic `xvfb-run` wrapper is skipped.
 
 ### Run with Options
 
@@ -169,15 +254,15 @@ docker run -p 8000:8000 \
   -v $(pwd)/cache:/app/cache \
   -e CONFIG_SERVER__API_KEY="your-api-key-here" \
   -e CONFIG_GEMINI__CLIENTS__0__ID="client-a" \
-  -e CONFIG_GEMINI__CLIENTS__0__COOKIES="__Secure-1PSID=your-secure-1psid; __Secure-1PSIDTS=your-secure-1psidts; SID=your-sid" \
+  -e CONFIG_GEMINI__CLIENTS__0__COOKIES="<PASTE THE COMPLETE COOKIE HEADER VALUE HERE>" \
   -e GEMINI_COOKIE_PATH="/app/cache" \
-  ghcr.io/nativu5/gemini-fastapi
+  ghcr.io/luuquangvu/gemini-fastapi:latest
 ```
 
 > [!TIP]
 > Add `CONFIG_GEMINI__CLIENTS__N__PROXY` only if you need a proxy; omit the variable to keep direct connections.
 >
-> `GEMINI_COOKIE_PATH` points to the directory inside the container where refreshed cookies are stored. Bind-mounting it (e.g. `-v $(pwd)/cache:/app/cache`) preserves those cookies across container rebuilds/recreations so you rarely need to re-authenticate.
+> `GEMINI_COOKIE_PATH` points to the directory inside the container where refreshed cookies are stored. Bind-mounting it (e.g. `-v $(pwd)/cache:/app/cache`) preserves those cookies across container rebuilds/recreations so you rarely need to re-authenticate. The image already includes Node.js, Google Chrome and `playwright-core` for BotGuard; keep `GEMINI_BOTGUARD_NODE_PATH` and `GEMINI_BOTGUARD_CHROME` only if you override the bundled paths.
 
 ### Run with Docker Compose
 
@@ -186,9 +271,10 @@ Create a `docker-compose.yml` file:
 ```yaml
 services:
   gemini-fastapi:
-    image: ghcr.io/nativu5/gemini-fastapi:latest
+    image: ghcr.io/luuquangvu/gemini-fastapi:latest
     ports:
       - "8000:8000"
+    shm_size: "1gb" # Extra /dev/shm for the Chrome BotGuard sidecar
     volumes:
       # - ./config:/app/config      # Uncomment to use a custom config file
       # - ./certs:/app/certs        # Uncomment to enable HTTPS with your certs
@@ -199,6 +285,8 @@ services:
       - CONFIG_SERVER__PORT=8000
       - CONFIG_SERVER__API_KEY=${API_KEY}
       - CONFIG_GEMINI__CLIENTS__0__ID=client-a
+      # COOKIES must be the ENTIRE Cookie header value ("name=value; name2=value2; ..."),
+      # copied from a signed-in request — not only individual cookie values.
       - CONFIG_GEMINI__CLIENTS__0__COOKIES=${COOKIES}
       - GEMINI_COOKIE_PATH=/app/cache # must match the cache volume mount above
     restart: on-failure:3 # Avoid retrying too many times
@@ -244,7 +332,9 @@ export CONFIG_SERVER__API_KEY="your-secure-api-key"
 
 # Override Gemini credentials for client 0
 export CONFIG_GEMINI__CLIENTS__0__ID="client-a"
-export CONFIG_GEMINI__CLIENTS__0__COOKIES="__Secure-1PSID=your-secure-1psid; __Secure-1PSIDTS=your-secure-1psidts; SID=your-sid"
+# Paste the ENTIRE Cookie header value ("name=value; name2=value2; ...") from the browser,
+# including all cookies (not only individual cookie values or the keys shown in examples).
+export CONFIG_GEMINI__CLIENTS__0__COOKIES="<PASTE THE COMPLETE COOKIE HEADER VALUE HERE>"
 
 # Override optional proxy settings for client 0
 export CONFIG_GEMINI__CLIENTS__0__PROXY="socks5://127.0.0.1:1080"
@@ -272,36 +362,6 @@ Gemini Web remains authoritative for whether a request that passes this local gu
 Conversations are stored with the ID of the client that generated them.
 Keep these identifiers stable in your configuration so that sessions remain valid
 when you update the cookie list.
-
-### Gemini Credentials
-
-> [!WARNING]
-> Keep these credentials secure and never commit them to version control. These cookies provide access to your Google account.
-
-<!-- Keeps the credential warnings as separate blockquotes (markdownlint MD028). -->
-
-> [!WARNING]
-> **Session Stability**: If cookies expire frequently, use Firefox to extract cookies. Recent versions of Chromium-based browsers use "Device Bound Session Credentials", which improves security but causes cookies to remain valid for only a few hours and prevents them from being renewed.
-
-To use Gemini-FastAPI, copy the `Cookie` header of a signed-in request:
-
-1. Open [Gemini](https://gemini.google.com/) in a private/incognito browser window and sign in
-2. Open Developer Tools (F12)
-3. Open **Network** and reload; select any request to `gemini.google.com`
-4. Under **Request Headers**, copy the value of `Cookie` — it must include `__Secure-1PSID`
-
-A client without valid cookies runs as a guest: no history, no uploads and no model choice. A
-client whose cookies Google rejects falls back to guest after a warning.
-
-> [!IMPORTANT]
-> **Enable [Gemini Apps activity](https://myactivity.google.com/product/gemini)** to ensure stable conversation persistence.
->
-> While active chat turns may work temporarily without it, any transient error, TLS session restart, or server reboot can cause Google to expire the conversation metadata. If this setting is disabled, the model will **completely lose the context of your multi-turn conversation**, making old threads unreachable even if they are stored in your local LMDB.
-
-<!-- Keeps the two callouts as separate blockquotes (markdownlint MD028). -->
-
-> [!TIP]
-> For detailed instructions, refer to the [HanaokaYuzu/Gemini-API authentication guide](https://github.com/HanaokaYuzu/Gemini-API?tab=readme-ov-file#authentication).
 
 ### Proxy Settings
 

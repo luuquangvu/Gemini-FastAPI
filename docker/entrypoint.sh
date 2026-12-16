@@ -15,6 +15,21 @@ export APP_UID APP_GID
 # that is not writable.
 python /usr/local/bin/docker-prepare-dirs.py
 
+# Give the BotGuard sidecar a virtual display so its default "auto" mode can fall
+# back from headless Chrome to headful Chrome under Xvfb. Set
+# GEMINI_BOTGUARD_HEADLESS=true to force headless-only mode without starting Xvfb;
+# an existing DISPLAY is also left untouched.
+if [ -z "${DISPLAY:-}" ] \
+    && [ "${GEMINI_BOTGUARD_HEADLESS:-auto}" != "true" ] \
+    && command -v xvfb-run >/dev/null 2>&1; then
+    case "${1:-}" in
+        xvfb-run|*/xvfb-run) ;;
+        *)
+            set -- xvfb-run -a -s "-screen 0 1280x1024x24 -nolisten tcp" "$@"
+            ;;
+    esac
+fi
+
 # An explicit unprivileged container user (docker run --user) is honored as-is.
 # It cannot chown the mounts, but it can still refuse setuid/file-capability
 # escalation on the next exec.

@@ -9,7 +9,7 @@ import base64
 import time
 from typing import Any
 
-import orjson
+import msgspec
 import pytest
 from loguru import logger
 from pydantic import ValidationError
@@ -145,7 +145,7 @@ def test_an_unrepresentable_schema_is_asked_for_but_not_enforced(schema):
     )
     assert requirement is not None
     # Still shown to the model, but it cannot be used to judge the reply.
-    assert orjson.dumps(schema, option=orjson.OPT_SORT_KEYS).decode() in requirement.instruction
+    assert msgspec.json.encode(schema, order="sorted").decode() in requirement.instruction
     assert requirement.schema == {}
     assert requirement.strict is False
 
@@ -298,7 +298,9 @@ def test_an_ordinary_large_payload_fits_the_regex_budget():
         {"email": f"u{i}@example.com", "sku": f"ABC-{i:06d}", "slug": f"row-{i}"}
         for i in range(2000)
     ]
-    assert canonicalize_structured_output(orjson.dumps(rows).decode(), requirement) is not None
+    assert (
+        canonicalize_structured_output(msgspec.json.encode(rows).decode(), requirement) is not None
+    )
 
 
 def test_bounded_validator_preserves_pattern_properties_and_additional_properties():
@@ -1003,7 +1005,7 @@ def test_tool_call_with_language_tagged_parameter_fences():
     assert visible == ""
     assert len(tool_calls) == 1
     assert tool_calls[0].function.name == "execute_code"
-    args = orjson.loads(tool_calls[0].function.arguments)
+    args = msgspec.json.decode(tool_calls[0].function.arguments)
     assert args["code"] == "print('hello world')"
     assert args["config"] == {"timeout": 30, "debug": True}
 
@@ -1043,7 +1045,7 @@ def test_a_call_to_a_declared_tool_is_accepted():
         None, TOOL_CALL_OUTPUT, None, [_weather_tool(strict=True)]
     )
     assert [call.function.name for call in tool_calls] == ["get_weather"]
-    assert orjson.loads(tool_calls[0].function.arguments) == {"city": "Hanoi"}
+    assert msgspec.json.decode(tool_calls[0].function.arguments) == {"city": "Hanoi"}
 
 
 def test_tool_choice_none_rejects_a_declared_tool():
@@ -1094,7 +1096,7 @@ def test_a_numeric_string_that_only_fits_as_text_stays_a_string():
         "[ToolCalls][Call:get_weather][CallParameter:city]10001[/CallParameter][/Call][/ToolCalls]"
     )
     _, _, _, tool_calls = process_llm_output(None, raw, None, [_weather_tool(strict=True)])
-    assert orjson.loads(tool_calls[0].function.arguments)["city"] == "10001"
+    assert msgspec.json.decode(tool_calls[0].function.arguments)["city"] == "10001"
 
 
 @pytest.mark.parametrize(

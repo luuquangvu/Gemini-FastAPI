@@ -8,7 +8,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
-from app.server.chat import _resolve_model_name
+from app.server.chat import _resolve_model_name, _send_options
 from app.server.middleware import (
     get_media_store_dir,
     get_media_token,
@@ -16,27 +16,12 @@ from app.server.middleware import (
     verify_api_key,
 )
 from app.services import GeminiClientPool
-from app.utils.helper import IMAGE_GENERATION_FORCED_PROMPT, IMAGE_GENERATION_PROMPT
+from app.utils.helper import resolve_image_aspect_ratio
 
 router = APIRouter()
 
-# Official Imagen aspect ratios supported by Google AI Studio & Imagen 3
-VALID_ASPECT_RATIOS = (
-    "1:1",
-    "9:16",
-    "16:9",
-    "3:4",
-    "4:3",
-    "3:2",
-    "2:3",
-    "5:4",
-    "4:5",
-    "21:9",
-    "4:1",
-    "1:4",
-    "8:1",
-    "1:8",
-)
+# Aspect ratios offered by Gemini's live image creation tool.
+VALID_ASPECT_RATIOS = ("1:1", "9:16", "3:4", "4:3", "16:9")
 
 
 class CreateImageRequest(BaseModel):
@@ -54,8 +39,7 @@ class CreateImageRequest(BaseModel):
     size: str | None = Field(
         default="1:1",
         description=(
-            "Aspect ratio or resolution: 1:1, 16:9, 9:16, 21:9, 4:3, 3:4, 3:2, 2:3, "
-            "5:4, 4:5, 4:1, 1:4, 8:1, 1:8, or standard OpenAI sizes"
+            "Aspect ratio or resolution: 1:1, 16:9, 9:16, 4:3, 3:4, or standard OpenAI sizes"
         ),
     )
     response_format: Literal["url", "b64_json"] | None = Field(
@@ -86,35 +70,8 @@ class ImagesResponse(BaseModel):
 
 
 def _resolve_aspect_ratio(size: str | None) -> str | None:
-    """Map user-provided size or OpenAI resolution string to Imagen aspect ratio."""
-    if not size:
-        return None
-    s = size.strip().lower()
-
-    # Direct match with official aspect ratios
-    for ar in VALID_ASPECT_RATIOS:
-        if s == ar.lower():
-            return ar
-
-    # Standard OpenAI pixel dimension mappings
-    mapping = {
-        "1024x1024": "1:1",
-        "512x512": "1:1",
-        "2048x2048": "1:1",
-        "1792x1024": "16:9",
-        "1920x1080": "16:9",
-        "1280x720": "16:9",
-        "1024x1792": "9:16",
-        "1080x1920": "9:16",
-        "720x1280": "9:16",
-        "1024x768": "4:3",
-        "800x600": "4:3",
-        "768x1024": "3:4",
-        "600x800": "3:4",
-        "2560x1080": "21:9",
-        "3440x1440": "21:9",
-    }
-    return mapping.get(s)
+    """Map user-provided size or OpenAI resolution string to a live tool aspect ratio."""
+    return resolve_image_aspect_ratio(size)
 
 
 @router.post(
@@ -157,15 +114,8 @@ async def create_image(
     prompt_lower = prompt_clean.lower()
 
     # This endpoint always generates an image (OpenAI semantics: the prompt is the image
-    # description), so the user prompt passes through untouched, in any language. Emitting an
-    # image is enforced with the same system instruction chat.py uses for the `image_generation`
-    # tool instead of language-dependent trigger-word heuristics.
+    # description), so the live image tool flag turns the request into an image generation.
     generation_prompt = prompt_clean
-
-    # Aspect Ratio handling: append clean aspect ratio directive if requested
-    ar = _resolve_aspect_ratio(request.size)
-    if ar and f"{ar} aspect ratio" not in prompt_lower and f"aspect ratio {ar}" not in prompt_lower:
-        generation_prompt = f"{generation_prompt} in {ar} aspect ratio"
 
     # Optional resolution preference (1k, 2k, 4k) without polluting artistic style
     if request.quality in ("1k", "2k", "4k") and request.quality not in prompt_lower:
@@ -177,10 +127,12 @@ async def create_image(
     elif request.style == "natural" and "natural" not in prompt_lower:
         generation_prompt = f"{generation_prompt}, natural style"
 
-    image_instruction = f"{IMAGE_GENERATION_PROMPT}\n\n{IMAGE_GENERATION_FORCED_PROMPT}"
+    ar = _resolve_aspect_ratio(request.size)
+    image_options = {"aspect_ratio": ar} if ar else None
+    send_options = _send_options(tool="image", image_options=image_options)
 
     try:
-        resp = await session.send_message(f"{image_instruction}\n\n{generation_prompt}")
+        resp = await session.send_message(generation_prompt, **send_options)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

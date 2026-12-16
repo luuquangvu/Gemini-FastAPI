@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
-import orjson
+import msgspec
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from gemini_webapi import ModelOutput
@@ -75,6 +75,7 @@ from app.server.middleware import (
     verify_gemini_api_key,
 )
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
+from app.utils.config import ThinkingLevel
 from app.utils.helper import (
     StructuredOutputValidationError,
     ToolCallValidationError,
@@ -175,7 +176,7 @@ def _gemini_contents_to_messages(
                         function=AppToolCallFunction(
                             name=part.functionCall.name,
                             arguments=(
-                                orjson.dumps(part.functionCall.args).decode("utf-8")
+                                msgspec.json.encode(part.functionCall.args).decode("utf-8")
                                 if part.functionCall.args
                                 else "{}"
                             ),
@@ -184,7 +185,7 @@ def _gemini_contents_to_messages(
                 )
 
             if part.functionResponse:
-                resp_content = orjson.dumps(part.functionResponse.response).decode("utf-8")
+                resp_content = msgspec.json.encode(part.functionResponse.response).decode("utf-8")
                 function_responses.append((part.functionResponse.name, resp_content))
 
         if function_responses:
@@ -306,8 +307,10 @@ def _to_gemini_response(
         fn_name = fn.name if hasattr(fn, "name") else fn.get("name", "")
         fn_args_raw = fn.arguments if hasattr(fn, "arguments") else fn.get("arguments", "{}")
         try:
-            fn_args = orjson.loads(fn_args_raw) if isinstance(fn_args_raw, str) else fn_args_raw
-        except orjson.JSONDecodeError:
+            fn_args = (
+                msgspec.json.decode(fn_args_raw) if isinstance(fn_args_raw, str) else fn_args_raw
+            )
+        except msgspec.DecodeError:
             fn_args = {}
         parts.append(GeminiPart(functionCall=GeminiFunctionCall(name=fn_name, args=fn_args)))
 
@@ -345,6 +348,19 @@ def _to_gemini_error(status_code: int, message: str, grpc_status: str) -> Gemini
     )
 
 
+def _gemini_thinking_level(request: GeminiGenerateContentRequest) -> str | None:
+    """The thinking level requested by a Gemini request, normalized for the live client."""
+    if not request.generationConfig or not request.generationConfig.thinkingConfig:
+        return None
+    raw = request.generationConfig.thinkingConfig.thinkingLevel
+    if raw is None:
+        return None
+    normalized = raw.strip().lower()
+    if normalized.startswith("thinking_level_"):
+        normalized = normalized.removeprefix("thinking_level_")
+    return None if normalized in ("", "auto") else normalized
+
+
 def _log_ignored_gemini_options(
     request: GeminiGenerateContentRequest, response_schema: dict[str, Any] | None
 ) -> None:
@@ -358,15 +374,20 @@ def _log_ignored_gemini_options(
         ignored.add("safetySettings")
 
     if gen_cfg := request.generationConfig:
-        supported_structured_fields: set[str] = set()
+        supported_fields: set[str] = set()
         if gen_cfg.responseMimeType == "application/json":
-            supported_structured_fields.add("responseMimeType")
+            supported_fields.add("responseMimeType")
         # An empty schema still counts; `None` means none was sent, or JSON was not asked for.
         if response_schema is not None:
-            supported_structured_fields.update(("responseSchema", "responseJsonSchema"))
-        ignored.update(
-            name for name in gen_cfg.model_fields_set if name not in supported_structured_fields
-        )
+            supported_fields.update(("responseSchema", "responseJsonSchema"))
+        if gen_cfg.thinkingConfig is not None and gen_cfg.thinkingConfig.thinkingLevel is not None:
+            supported_fields.add("thinkingConfig")
+            ignored.update(
+                f"thinkingConfig.{name}"
+                for name in gen_cfg.thinkingConfig.model_fields_set
+                if name != "thinkingLevel"
+            )
+        ignored.update(name for name in gen_cfg.model_fields_set if name not in supported_fields)
 
     if request.toolConfig and (call_config := request.toolConfig.functionCallingConfig):
         mode = call_config.mode.upper()
@@ -415,6 +436,15 @@ def _validate_gemini_request(request: GeminiGenerateContentRequest) -> str | Non
 
     if request.generationConfig:
         gen_cfg = request.generationConfig
+        if gen_cfg.thinkingConfig and gen_cfg.thinkingConfig.thinkingLevel is not None:
+            raw_level = (
+                gen_cfg.thinkingConfig.thinkingLevel.strip().lower().removeprefix("thinking_level_")
+            )
+            allowed_levels = {choice.value for choice in ThinkingLevel}
+            if raw_level not in ("", "auto") and raw_level not in allowed_levels:
+                return "generationConfig.thinkingConfig.thinkingLevel must be one of: " + ", ".join(
+                    choice.value for choice in ThinkingLevel
+                )
         # Only `responseJsonSchema` is JSON Schema, so only it can be judged as such.
         # `responseSchema` is the OpenAPI subset, translated at use time; a gap in that
         # translation must not turn a valid Gemini request into a 400.
@@ -624,6 +654,7 @@ async def gemini_generate_content(
             tmp_dir=tmp_dir,
             stream=False,
             temporary=use_temporary,
+            thinking_level=_gemini_thinking_level(request),
         )
     except Exception as e:
         logger.exception("[Gemini API] Gemini call failed")
@@ -789,6 +820,7 @@ async def gemini_stream_generate_content(
             tmp_dir=tmp_dir,
             stream=True,
             temporary=use_temporary,
+            thinking_level=_gemini_thinking_level(request),
         )
     except Exception as e:
         logger.exception("[Gemini API] Gemini streaming call failed")
@@ -860,7 +892,7 @@ def _create_gemini_streaming_response(
                         ],
                     )
                     payload = think_resp.model_dump(mode="json", exclude_none=True)
-                    yield f"data: {orjson.dumps(payload).decode('utf-8')}\n\n"
+                    yield f"data: {msgspec.json.encode(payload).decode('utf-8')}\n\n"
 
                 if text_delta := chunk.text_delta:
                     full_text += text_delta
@@ -879,12 +911,13 @@ def _create_gemini_streaming_response(
                             ],
                         )
                         payload = chunk_resp.model_dump(mode="json", exclude_none=True)
-                        yield f"data: {orjson.dumps(payload).decode('utf-8')}\n\n"
+                        yield f"data: {msgspec.json.encode(payload).decode('utf-8')}\n\n"
 
         except Exception as e:
             logger.exception(f"[Gemini API] Streaming error: {e}")
             err_resp = _to_gemini_error(500, "Streaming error occurred.", "INTERNAL")
-            yield f"data: {orjson.dumps(err_resp.model_dump(mode='json')).decode('utf-8')}\n\n"
+            err_payload = msgspec.json.encode(err_resp.model_dump(mode="json")).decode("utf-8")
+            yield f"data: {err_payload}\n\n"
             return
 
         # Use the final chunk's full text if available
@@ -907,7 +940,7 @@ def _create_gemini_streaming_response(
                 ],
             )
             payload = chunk_resp.model_dump(mode="json", exclude_none=True)
-            yield f"data: {orjson.dumps(payload).decode('utf-8')}\n\n"
+            yield f"data: {msgspec.json.encode(payload).decode('utf-8')}\n\n"
 
         # --- post-processing: protective layer so the SSE tail survives errors ---
         # The two expected failures are reported with their own message and status, matching the
@@ -920,18 +953,21 @@ def _create_gemini_streaming_response(
         except StructuredOutputValidationError as exc:
             logger.warning(f"[Gemini API] Structured output rejected mid-stream: {exc}")
             err_resp = _to_gemini_error(502, str(exc), "INTERNAL")
-            yield f"data: {orjson.dumps(err_resp.model_dump(mode='json')).decode('utf-8')}\n\n"
+            err_payload = msgspec.json.encode(err_resp.model_dump(mode="json")).decode("utf-8")
+            yield f"data: {err_payload}\n\n"
             return
         except ToolCallValidationError as exc:
             logger.warning(f"[Gemini API] Tool call rejected mid-stream: {exc}")
             err_resp = _to_gemini_error(502, str(exc), "INTERNAL")
-            yield f"data: {orjson.dumps(err_resp.model_dump(mode='json')).decode('utf-8')}\n\n"
+            err_payload = msgspec.json.encode(err_resp.model_dump(mode="json")).decode("utf-8")
+            yield f"data: {err_payload}\n\n"
             return
 
         if choice_error := _tool_choice_failure(tool_choice, tool_calls):
             logger.warning(f"[Gemini API] Forced tool choice unmet mid-stream: {choice_error}")
             err_resp = _to_gemini_error(502, choice_error, "INTERNAL")
-            yield f"data: {orjson.dumps(err_resp.model_dump(mode='json')).decode('utf-8')}\n\n"
+            err_payload = msgspec.json.encode(err_resp.model_dump(mode="json")).decode("utf-8")
+            yield f"data: {err_payload}\n\n"
             return
 
         try:
@@ -948,7 +984,7 @@ def _create_gemini_streaming_response(
                     ],
                 )
                 payload = structured_chunk.model_dump(mode="json", exclude_none=True)
-                yield f"data: {orjson.dumps(payload).decode('utf-8')}\n\n"
+                yield f"data: {msgspec.json.encode(payload).decode('utf-8')}\n\n"
 
             image_store = get_media_store_dir()
             seen_hashes: set[str] = set()
@@ -982,7 +1018,7 @@ def _create_gemini_streaming_response(
                         ],
                     )
                     payload = img_chunk.model_dump(mode="json", exclude_none=True)
-                    yield f"data: {orjson.dumps(payload).decode('utf-8')}\n\n"
+                    yield f"data: {msgspec.json.encode(payload).decode('utf-8')}\n\n"
                     images.append(inline)
                 except Exception as exc:
                     logger.warning(f"[Gemini API] Failed to process streaming image: {exc}")
@@ -1010,11 +1046,11 @@ def _create_gemini_streaming_response(
                     )
                     try:
                         fn_args = (
-                            orjson.loads(fn_args_raw)
+                            msgspec.json.decode(fn_args_raw)
                             if isinstance(fn_args_raw, str)
                             else fn_args_raw
                         )
-                    except orjson.JSONDecodeError:
+                    except msgspec.DecodeError:
                         fn_args = {}
                     final_parts.append(
                         GeminiPart(functionCall=GeminiFunctionCall(name=fn_name, args=fn_args))
@@ -1039,7 +1075,7 @@ def _create_gemini_streaming_response(
                 modelVersion=model_name,
             )
             payload = final_resp.model_dump(mode="json", exclude_none=True)
-            yield f"data: {orjson.dumps(payload).decode('utf-8')}\n\n"
+            yield f"data: {msgspec.json.encode(payload).decode('utf-8')}\n\n"
 
             _persist_conversation(
                 db,
@@ -1053,7 +1089,8 @@ def _create_gemini_streaming_response(
         except Exception as exc:
             logger.exception(f"[Gemini API] Post-processing error: {exc}")
             err_resp = _to_gemini_error(500, "Post-processing error.", "INTERNAL")
-            yield f"data: {orjson.dumps(err_resp.model_dump(mode='json')).decode('utf-8')}\n\n"
+            err_payload = msgspec.json.encode(err_resp.model_dump(mode="json")).decode("utf-8")
+            yield f"data: {err_payload}\n\n"
 
     return StreamingResponse(
         generate_stream(),

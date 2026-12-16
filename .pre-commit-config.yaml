@@ -29,6 +29,13 @@ repos:
         pass_filenames: false
         always_run: true
 
+      - id: prettier
+        name: Run Prettier
+        entry: npx --no-install prettier --write .
+        language: system
+        pass_filenames: false
+        always_run: true
+
       - id: pytest
         name: Run Pytest
         entry: uv run --locked pytest
