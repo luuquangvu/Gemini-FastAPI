@@ -85,13 +85,14 @@ apt-get install -y --no-install-recommends \
 	tini nodejs google-chrome-stable fonts-liberation xvfb xauth
 rm -rf /var/lib/apt/lists/*
 groupadd --gid 10000 app
-useradd --uid 10000 --gid app --home-dir /app --no-create-home \
+useradd --uid 10000 --gid app --home-dir /home/app --create-home \
 	--shell /usr/sbin/nologin app
 mkdir -p /app/cache /app/data
 chown app:app /app/cache /app/data
 EOF
 
 ENV PATH="/app/.venv/bin:$PATH" \
+    HOME=/home/app \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     GEMINI_COOKIE_PATH=/app/cache \

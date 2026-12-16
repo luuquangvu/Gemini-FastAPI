@@ -7,7 +7,8 @@ set -eu
 # rather than drop, privileges inside the container.
 APP_UID=10000
 APP_GID=10000
-export APP_UID APP_GID
+APP_HOME=/home/app
+export APP_UID APP_GID APP_HOME
 
 # The storage and cache locations are configurable, so resolve the effective paths
 # instead of assuming they all live under /app/data. When this runs as root it also
@@ -34,9 +35,15 @@ fi
 # It cannot chown the mounts, but it can still refuse setuid/file-capability
 # escalation on the next exec.
 if [ "$(id -u)" -ne 0 ]; then
+    if [ -z "${HOME:-}" ] || [ ! -w "${HOME}" ]; then
+        export HOME="$APP_HOME"
+    fi
     exec /usr/bin/setpriv --no-new-privs "$@"
 fi
 
+# setpriv changes UID/GID without updating HOME, so point Chrome/crashpad at
+# the writable runtime home before dropping privileges.
+export HOME="$APP_HOME"
 exec /usr/bin/setpriv \
     --reuid="$APP_UID" \
     --regid="$APP_GID" \
