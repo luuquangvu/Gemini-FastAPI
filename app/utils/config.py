@@ -212,9 +212,7 @@ class GeminiConfig(BaseModel):
         if not isinstance(value, str):
             return value
         normalized = value.strip().lower()
-        if not normalized or normalized == "auto":
-            return None
-        return normalized
+        return None if not normalized or normalized == "auto" else normalized
 
 
 class CORSConfig(BaseModel):

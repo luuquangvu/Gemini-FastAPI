@@ -1,5 +1,6 @@
 """GeminiClient wrapper providing connection management and message formatting."""
 
+import inspect
 import io
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,7 @@ class GeminiClientWrapper(GeminiClient):
     async def init(self, *args: Any, **kwargs: Any) -> None:
         """Inject default configuration values from global settings."""
         config = g_config.gemini
-        init_kwargs: dict[str, Any] = {
+        config_kwargs: dict[str, Any] = {
             "timeout": config.timeout,
             "watchdog_timeout": config.watchdog_timeout,
             "auto_refresh": config.auto_refresh,
@@ -49,12 +50,17 @@ class GeminiClientWrapper(GeminiClient):
             "auto_close": config.auto_close,
             "close_delay": config.close_delay,
             "verbose": config.verbose,
-            # A full Cookie header makes Gemini answer in the account's language, and the
-            # library then names models after what Gemini calls them: "gemini-自动".
-            "language": "en",
         }
         if self._cfg_impersonate is not None:
-            init_kwargs["impersonate"] = self._cfg_impersonate
+            config_kwargs["impersonate"] = self._cfg_impersonate
+        positional_kwargs: dict[str, Any] = {}
+        if args:
+            signature = inspect.signature(GeminiClient.init)
+            bound = signature.bind_partial(self, *args)
+            positional_kwargs = {
+                name: value for name, value in bound.arguments.items() if name != "self"
+            }
+        init_kwargs = {**config_kwargs, **positional_kwargs, **kwargs}
         try:
             await super().init(**init_kwargs)
             self.latest_chat_cid = None
@@ -98,8 +104,8 @@ class GeminiClientWrapper(GeminiClient):
         return self.account_status == AccountStatus.UNAUTHENTICATED
 
     def can_upload(self) -> bool:
-        """Whether files may be attached; Google rejects uploads from a guest session."""
-        return not self.is_guest()
+        """Whether files may be attached; uploads require an available account."""
+        return self.account_status == AccountStatus.AVAILABLE
 
     def usable_model(self, model: ModelSpec) -> ModelSpec:
         """The requested model, or the only one a guest session may use.
