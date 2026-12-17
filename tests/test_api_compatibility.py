@@ -15,7 +15,12 @@ from loguru import logger
 from pydantic import ValidationError
 
 from app.models.core import AppContentItem, AppToolCall, AppToolCallFunction
-from app.models.gemini_models import GeminiGenerateContentRequest, GeminiGenerationConfig
+from app.models.gemini_models import (
+    GeminiContent,
+    GeminiGenerateContentRequest,
+    GeminiGenerationConfig,
+    GeminiPart,
+)
 from app.models.models import (
     ChatCompletionNamedToolChoice,
     FunctionCallOutput,
@@ -42,6 +47,7 @@ from app.server.chat import (
     _validate_responses_input,
 )
 from app.server.gemini import (
+    _gemini_contents_to_messages,
     _gemini_response_schema,
     _gemini_structured_requirement,
     _gemini_tools_to_internal,
@@ -1097,6 +1103,30 @@ def test_a_numeric_string_that_only_fits_as_text_stays_a_string():
     )
     _, _, _, tool_calls = process_llm_output(None, raw, None, [_weather_tool(strict=True)])
     assert msgspec.json.decode(tool_calls[0].function.arguments)["city"] == "10001"
+
+
+def test_streamed_gemini_chunks_are_joined_and_non_answer_parts_are_ignored():
+    """Google SDKs replay streamed replies as one model content per chunk.
+
+    Empty final parts, blank whitespace around images, and thought parts must not break the
+    history match or turn into a separate answer.
+    """
+    contents = [
+        GeminiContent(role="user", parts=[GeminiPart(text="First question")]),
+        GeminiContent(role="model", parts=[GeminiPart(text="Here ")]),
+        GeminiContent(role="model", parts=[GeminiPart(text="thinking", thought=True)]),
+        GeminiContent(role="model", parts=[GeminiPart(text="it is.")]),
+        GeminiContent(role="model", parts=[GeminiPart(text="")]),
+        GeminiContent(role="user", parts=[GeminiPart(text="Second question")]),
+    ]
+
+    messages = _gemini_contents_to_messages(contents)
+
+    assert [(message.role, message.content) for message in messages] == [
+        ("user", "First question"),
+        ("assistant", "Here it is."),
+        ("user", "Second question"),
+    ]
 
 
 @pytest.mark.parametrize(

@@ -1,9 +1,9 @@
-"""Native Gemini REST API v1beta endpoints.
+"""Native Gemini REST API endpoints exposed under the official `/v1` paths.
 
-- GET  /v1beta/models                                — list models
-- GET  /v1beta/models/{model}                        — get one model
-- POST /v1beta/models/{model}:generateContent        — non-streaming generation
-- POST /v1beta/models/{model}:streamGenerateContent  — streaming (SSE)
+- GET  /v1/models                                — list models (dispatched with OpenAI's list)
+- GET  /v1/models/{model}                        — get one model
+- POST /v1/models/{model}:generateContent        — non-streaming generation
+- POST /v1/models/{model}:streamGenerateContent  — streaming (SSE)
 
 Requests are translated into the same internal AppMessage/FunctionTool pipeline the
 OpenAI-shaped routes use, so this module owns only the Gemini wire format: it converts
@@ -112,6 +112,34 @@ def _stored_reply(text: str, images: list[GeminiInlineData]) -> str | list[AppCo
     return [*text_items, *(_inline_data_item(image) for image in images)]
 
 
+def _join_streamed_chunks(contents: list[GeminiContent]) -> list[GeminiContent]:
+    """Join each run of consecutive `model` contents into one content.
+
+    Google's SDKs record a streamed reply as one content per chunk and send them all back. The
+    reply was stored as a single message, so it only matches the stored chat when read as one.
+    """
+    joined: list[GeminiContent] = []
+    for content in contents:
+        if not (joined and joined[-1].role == content.role == "model"):
+            joined.append(content)
+            continue
+        parts = list(joined[-1].parts)
+        for part in content.parts:
+            if part.thought:  # or it would stand between two pieces of the same text
+                continue
+            if (
+                parts
+                and part.text is not None
+                and parts[-1].text is not None
+                and not parts[-1].thought
+            ):
+                parts[-1] = GeminiPart(text=parts[-1].text + part.text)
+            else:
+                parts.append(part)
+        joined[-1] = GeminiContent(role="model", parts=parts)
+    return joined
+
+
 def _gemini_contents_to_messages(
     contents: list[GeminiContent],
     system_instruction: Any | None = None,
@@ -132,10 +160,10 @@ def _gemini_contents_to_messages(
             if hasattr(system_instruction, "parts")
             else (system_instruction.get("parts") or [])
         )
-        if sys_texts := [p.text for p in sys_parts if p.text]:
+        if sys_texts := [p.text for p in sys_parts if p.text and not p.thought]:
             messages.append(AppMessage(role="system", content="\n".join(sys_texts)))
 
-    for content in contents:
+    for content in _join_streamed_chunks(contents):
         role = content.role or "user"
         parts = content.parts or []
 
@@ -151,7 +179,13 @@ def _gemini_contents_to_messages(
         function_responses: list[tuple[str | None, str]] = []  # (name, content_json)
 
         for part in parts:
-            if part.text is not None:
+            if part.thought:
+                # A thought this server returned, replayed by the client: not part of the answer.
+                continue
+
+            # The empty part that ends a streamed reply, and the blank lines that are all the text
+            # of a reply with a generated image, are not in the reply as it is stored.
+            if part.text and part.text.strip():
                 text_fragments.append(part.text)
 
             if part.inlineData:
@@ -205,7 +239,9 @@ def _gemini_contents_to_messages(
                 ordered_items: list[AppContentItem] = []
                 text_idx, media_idx = 0, 0
                 for part in parts:
-                    if part.text is not None and text_idx < len(text_fragments):
+                    if part.thought:
+                        continue
+                    if part.text and part.text.strip() and text_idx < len(text_fragments):
                         ordered_items.append(
                             AppContentItem(type="text", text=text_fragments[text_idx])
                         )
@@ -519,9 +555,8 @@ def _model_data_to_gemini_info(model_data: Any) -> GeminiModelInfo:
     )
 
 
-@router.get("/v1beta/models")
-async def gemini_list_models(api_key: str = Depends(verify_gemini_api_key)):
-    """List available models (Gemini API format)."""
+async def list_available_models_native() -> GeminiModelListResponse:
+    """Return available models in Gemini API format."""
     models = await _get_available_models(GeminiClientPool())
 
     logger.info(f"[Gemini API] Retrieved {len(models)} models")
@@ -532,7 +567,7 @@ async def gemini_list_models(api_key: str = Depends(verify_gemini_api_key)):
     return GeminiModelListResponse(models=gemini_models)
 
 
-@router.get("/v1beta/models/{model:path}")
+@router.get("/v1/models/{model:path}")
 async def gemini_get_model(model: str, api_key: str = Depends(verify_gemini_api_key)):
     """Get one model's info (Gemini API format)."""
     model_name = _strip_model_prefix(model)
@@ -556,7 +591,7 @@ async def gemini_get_model(model: str, api_key: str = Depends(verify_gemini_api_
     )
 
 
-@router.post("/v1beta/models/{model:path}:generateContent")
+@router.post("/v1/models/{model:path}:generateContent")
 async def gemini_generate_content(
     model: str,
     request: GeminiGenerateContentRequest,
@@ -731,7 +766,7 @@ async def gemini_generate_content(
     )
 
 
-@router.post("/v1beta/models/{model:path}:streamGenerateContent")
+@router.post("/v1/models/{model:path}:streamGenerateContent")
 async def gemini_stream_generate_content(
     model: str,
     request: GeminiGenerateContentRequest,
@@ -1059,9 +1094,11 @@ def _create_gemini_streaming_response(
             final_resp = GeminiGenerateContentResponse(
                 candidates=[
                     GeminiCandidate(
-                        content=GeminiContent(role="model", parts=final_parts)
-                        if final_parts
-                        else None,
+                        # Google's SDKs drop a whole turn from the chat history when any chunk
+                        # of it comes without content.
+                        content=GeminiContent(
+                            role="model", parts=final_parts or [GeminiPart(text="")]
+                        ),
                         finishReason="STOP",
                         index=0,
                     )

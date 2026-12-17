@@ -28,7 +28,7 @@ def _build_app(max_body_bytes: int = LIMIT, *, with_cors: bool = False) -> FastA
     async def echo(request: Request):
         return {"received": len(await request.body())}
 
-    @app.post("/v1beta/models/x:generateContent")
+    @app.post("/v1/models/x:generateContent")
     async def gemini_echo(request: Request):
         return {"received": len(await request.body())}
 
@@ -87,7 +87,7 @@ def test_the_gemini_surface_gets_googles_error_envelope(content):
     """Verify oversize requests to Gemini endpoints return Google error format."""
     body = content if content is not None else _chunks(LIMIT * 5)
     with TestClient(_build_app()) as client:
-        response = client.post("/v1beta/models/x:generateContent", content=body)
+        response = client.post("/v1/models/x:generateContent", content=body)
     assert response.status_code == 413
     error = response.json()["error"]
     assert error["code"] == 413
@@ -146,7 +146,7 @@ def _build_error_envelope_app() -> FastAPI:
     async def openai_boom():
         raise HTTPException(status_code=400, detail="bad")
 
-    @app.get("/v1beta/boom")
+    @app.get("/v1/models/boom")
     async def google_boom():
         raise HTTPException(status_code=400, detail="bad")
 
@@ -161,7 +161,7 @@ def test_each_api_answers_an_http_error_in_its_own_envelope():
     """An error must read the way the SDK that made the call expects it to."""
     with TestClient(_build_error_envelope_app()) as client:
         openai = client.get("/v1/boom")
-        google = client.get("/v1beta/boom")
+        google = client.get("/v1/models/boom")
 
     assert openai.status_code == 400
     assert openai.json() == {
@@ -186,6 +186,77 @@ def test_a_malformed_request_is_a_bad_request_in_the_openai_envelope():
     assert error["type"] == "invalid_request_error"
     assert error["param"] is None
     assert error["code"] is None
+
+
+def _seed_model_list(monkeypatch) -> None:
+    """Give the real app a cached model list without initializing live Gemini clients."""
+    from app.models.models import ModelData
+    from app.server import chat
+
+    monkeypatch.setattr(
+        chat, "_AVAILABLE_MODELS_CACHE", [ModelData(id="gemini-test", created=0, owned_by="google")]
+    )
+
+
+@pytest.mark.parametrize(
+    ("headers", "query"),
+    [({"x-goog-api-key": "secret"}, ""), ({}, "?key=secret")],
+)
+def test_google_sdk_gets_the_native_model_list_on_v1(monkeypatch, headers, query):
+    """Google SDKs send their key as a header or query parameter; that must reach native `/v1`."""
+    from app.main import create_app
+
+    _seed_model_list(monkeypatch)
+    client = TestClient(create_app())
+    response = client.get(f"/v1/models{query}", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["models"][0]["name"] == "models/gemini-test"
+
+
+def test_openai_model_list_stays_on_v1_models(monkeypatch):
+    """A bearer token (or no Google key) must keep the OpenAI model list on `/v1/models`."""
+    from app.main import create_app
+
+    _seed_model_list(monkeypatch)
+    client = TestClient(create_app())
+    response = client.get("/v1/models")
+
+    assert response.status_code == 200
+    assert response.json()["data"][0]["id"] == "gemini-test"
+
+
+def test_v1beta_alias_is_not_served(monkeypatch):
+    """The old beta path must not remain as a hidden compatibility route."""
+    from app.main import create_app
+
+    _seed_model_list(monkeypatch)
+    client = TestClient(create_app())
+    response = client.get("/v1beta/models")
+
+    assert response.status_code == 404
+
+
+def test_native_v1_model_errors_use_googles_envelope():
+    """Official native `/v1/models/...` errors must not fall back to OpenAI's envelope."""
+    with TestClient(_build_error_envelope_app()) as client:
+        response = client.get("/v1/models/boom")
+
+    assert response.status_code == 400
+    assert response.json()["error"]["status"] == "INVALID_ARGUMENT"
+
+
+def test_google_model_list_auth_errors_use_googles_envelope(monkeypatch):
+    """A Google-key failure on `/v1/models` must use Google's envelope, not OpenAI's."""
+    from app.main import create_app
+    from app.utils import g_config
+
+    monkeypatch.setattr(g_config.server, "api_key", "secret")
+    client = TestClient(create_app())
+    response = client.get("/v1/models", headers={"x-goog-api-key": "wrong"})
+
+    assert response.status_code == 403
+    assert response.json()["error"]["status"] == "PERMISSION_DENIED"
 
 
 STEM = "img_" + "0" * 32

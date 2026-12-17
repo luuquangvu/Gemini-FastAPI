@@ -1,5 +1,5 @@
 # ruff: noqa: N815  # camelCase field names are the Gemini REST wire format
-"""Pydantic models for the Google Gemini REST API v1beta.
+"""Pydantic models for the Google Gemini REST API v1.
 
 Defines request and response models for the ``generateContent``,
 ``streamGenerateContent``, ``models.list``, and ``models.get`` endpoints.

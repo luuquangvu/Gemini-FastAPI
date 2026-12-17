@@ -184,9 +184,22 @@ def google_error_body(status_code: int, message: str) -> dict[str, Any]:
     return {"error": {"code": status_code, "message": message, "status": grpc_status}}
 
 
-def error_response(path: str, status_code: int, message: str) -> JSONResponse:
+def has_google_api_key(request: Request) -> bool:
+    """Whether a request sends its key the way Google's Gen AI SDKs do."""
+    return "x-goog-api-key" in request.headers or "key" in request.query_params
+
+
+def _uses_google_envelope(request: Request) -> bool:
+    """Whether an error for this request belongs in Google's error envelope."""
+    path = request.url.path
+    return path.startswith("/v1/models/") or (path == "/v1/models" and has_google_api_key(request))
+
+
+def error_response(
+    path: str, status_code: int, message: str, *, google: bool = False
+) -> JSONResponse:
     """An HTTP error in the envelope of the API that `path` belongs to."""
-    if path.startswith("/v1beta/"):
+    if google or path.startswith("/v1/models/"):
         return JSONResponse(
             status_code=status_code, content=google_error_body(status_code, message)
         )
@@ -203,18 +216,30 @@ def add_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException):
-        response = error_response(request.url.path, exc.status_code, str(exc.detail))
+        response = error_response(
+            request.url.path,
+            exc.status_code,
+            str(exc.detail),
+            google=_uses_google_envelope(request),
+        )
         response.headers.update(exc.headers or {})  # e.g. `Allow` on a 405
         return response
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError):
         """A malformed request is a 400 in both APIs, not FastAPI's 422."""
-        return error_response(request.url.path, 400, f"Invalid request: {exc.errors() or exc}")
+        return error_response(
+            request.url.path,
+            400,
+            f"Invalid request: {exc.errors() or exc}",
+            google=_uses_google_envelope(request),
+        )
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception):
-        return error_response(request.url.path, 500, str(exc))
+        return error_response(
+            request.url.path, 500, str(exc), google=_uses_google_envelope(request)
+        )
 
 
 def get_temp_dir():
@@ -255,7 +280,7 @@ def verify_gemini_api_key(request: Request):
 
 
 def verify_api_key(
-    credentials: HTTPAuthorizationCredentials = Depends(HTTPBearer(auto_error=False)),
+    credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False)),
 ):
     """Verify Bearer token against configured API key."""
     if not g_config.server.api_key:
@@ -269,6 +294,12 @@ def verify_api_key(
         raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Wrong API key")
 
     return api_key
+
+
+async def verify_request_api_key(request: Request) -> str:
+    """Verify an OpenAI Bearer token for routes that dispatch auth styles themselves."""
+    credentials = await HTTPBearer(auto_error=False)(request)
+    return verify_api_key(credentials)
 
 
 def add_request_size_limit_middleware(app: FastAPI) -> None:

@@ -37,6 +37,7 @@ from app.models import (
     FunctionCall,
     FunctionCallOutput,
     FunctionTool,
+    GeminiModelListResponse,
     ImageGeneration,
     ImageGenerationCall,
     ModelData,
@@ -63,7 +64,10 @@ from app.server.middleware import (
     get_media_store_dir,
     get_media_token,
     get_temp_dir,
+    has_google_api_key,
     verify_api_key,
+    verify_gemini_api_key,
+    verify_request_api_key,
 )
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
 from app.utils import g_config
@@ -2665,9 +2669,16 @@ def _create_responses_real_streaming_response(
 # --- Main Router Endpoints ---
 
 
-@router.get("/v1/models", response_model=ModelListResponse)
-async def list_models(api_key: str = Depends(verify_api_key)):
-    """Return the list of available models in OpenAI format."""
+@router.get("/v1/models", response_model=ModelListResponse | GeminiModelListResponse)
+async def list_models(request: Request):
+    """Return available models in OpenAI or Gemini-native format."""
+    if has_google_api_key(request):
+        verify_gemini_api_key(request)
+        from app.server.gemini import list_available_models_native
+
+        return await list_available_models_native()
+
+    await verify_request_api_key(request)
     pool = GeminiClientPool()
     models = await _get_available_models(pool)
     return ModelListResponse(data=models)

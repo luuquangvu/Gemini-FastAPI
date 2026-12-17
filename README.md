@@ -4,9 +4,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-green.svg)](https://fastapi.tiangolo.com/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[ English | [中文](README.zh.md) ]
-
-Web-based Gemini models wrapped into an OpenAI-compatible API. Powered by [HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API).
+Web-based Gemini models wrapped into OpenAI-compatible and Gemini-native APIs. Powered by [HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API), using the [luuquangvu/Gemini-API](https://github.com/luuquangvu/Gemini-API) fork for the live web transport, BotGuard sidecar, and media tools.
 
 **Call Gemini's web-based models via API without an API Key, completely free!**
 
@@ -15,7 +13,7 @@ Web-based Gemini models wrapped into an OpenAI-compatible API. Powered by [Hanao
 - **No Google API Key Required**: Use web cookies to freely access Gemini's models via API.
 - **Google Search Included**: Get up-to-date answers using web-based Gemini's search capabilities.
 - **Conversation Persistence**: LMDB-based storage supporting multi-turn conversations.
-- **Multi-modal Support**: Support for handling text, images, and file uploads.
+- **Multi-modal Support**: Support for text, images, audio, and file uploads; generated images, videos, and audio are stored and returned as links.
 - **Multi-account Load Balancing**: Distribute requests across multiple accounts with per-account proxy settings.
 
 ## Quick Start
@@ -63,11 +61,6 @@ image), so make sure that directory is writable and persisted across restarts.
 >
 > While active chat turns may work temporarily without it, any transient error, TLS session restart, or server reboot can cause Google to expire the conversation metadata. If this setting is disabled, the model will **completely lose the context of your multi-turn conversation**, making old threads unreachable even if they are stored in your local LMDB.
 
-<!-- Keeps the two callouts as separate blockquotes (markdownlint MD028). -->
-
-> [!TIP]
-> For detailed instructions, refer to the [HanaokaYuzu/Gemini-API authentication guide](https://github.com/HanaokaYuzu/Gemini-API?tab=readme-ov-file#authentication).
-
 ### Prerequisites
 
 - Python >= 3.14
@@ -78,12 +71,18 @@ image), so make sure that directory is writable and persisted across restarts.
 
 ### Installation
 
+> [!NOTE]
+> This repository is a fork of [Nativu5/Gemini-FastAPI](https://github.com/Nativu5/Gemini-FastAPI)
+> maintained with the latest features, including experimental features that are not (or not yet)
+> available upstream. Clone this fork when installing from source, or use its own image at
+> `ghcr.io/luuquangvu/gemini-fastapi:latest` instead of the upstream image to get these changes.
+
 The Python dependency and the Node.js BotGuard sidecar dependency need to be installed once.
 
 #### Using uv (Recommended)
 
 ```bash
-git clone https://github.com/Nativu5/Gemini-FastAPI.git
+git clone https://github.com/luuquangvu/Gemini-FastAPI.git
 cd Gemini-FastAPI
 uv sync
 npm ci --omit=dev
@@ -92,7 +91,7 @@ npm ci --omit=dev
 #### Using pip
 
 ```bash
-git clone https://github.com/Nativu5/Gemini-FastAPI.git
+git clone https://github.com/luuquangvu/Gemini-FastAPI.git
 cd Gemini-FastAPI
 pip install -e .
 npm ci --omit=dev
@@ -110,8 +109,10 @@ export GEMINI_BOTGUARD_NODE_PATH="$PWD/node_modules"
 
 If Chrome/Chromium is not installed system-wide, install the Playwright browser build with
 `npx playwright-core install chromium` (on Linux you may also need
-`npx playwright-core install-deps chromium`). Headless mode is used by default; set
-`GEMINI_BOTGUARD_HEADLESS=false` together with `xvfb-run -a` if headless BotGuard is rejected.
+`npx playwright-core install-deps chromium`). By default, `GEMINI_BOTGUARD_HEADLESS=auto` tries
+headless Chrome first and falls back to headful Chrome when a display is available. Set
+`GEMINI_BOTGUARD_HEADLESS=false` together with `xvfb-run -a` to force headful mode if headless
+BotGuard is rejected.
 
 ### Basic Configuration
 
@@ -146,7 +147,15 @@ The server will start on `http://localhost:8000` by default.
 
 ## API Endpoints
 
-The server provides several endpoints, including OpenAI-compatible ones.
+The server provides OpenAI-compatible and Gemini-native endpoints.
+
+Google's Gen AI SDKs default to the stable `v1` API, so the Gemini-native surface is served at
+`/v1`: `GET /v1/models` returns the native model list when the request authenticates with
+`x-goog-api-key` or `key=`, while Bearer-token requests keep the OpenAI model list.
+
+If `server.api_key` is set, send it as `Authorization: Bearer <key>`. The Gemini-native endpoints
+also accept the `x-goog-api-key` header and the `key` query parameter. Without an API key, the API
+and media links are open to anyone who can reach the server.
 
 ### OpenAI-Compatible Endpoints
 
@@ -158,7 +167,8 @@ level so they do not prevent an otherwise representable request from running.
 - **`GET /v1/models`**: Lists all supported Gemini models.
 - **`POST /v1/chat/completions`**: Unified chat interface.
   - **Streaming**: Set `stream: true` to receive real-time delta chunks.
-  - **Multi-modal**: Supports text, images, and file uploads.
+  - **Multi-modal**: Supports text, images, audio, and file uploads. Generated images and media
+    are saved and appended to the reply as `/media/...` links (markdown on chat endpoints).
   - **Tool Calling**: Supports function calling via the `tools` parameter.
   - **Structured Output**: Supports every `response_format` mode. `json_schema` is validated
     server-side against the supplied schema; `json_object` (JSON mode) only requires that the
@@ -166,15 +176,19 @@ level so they do not prevent an otherwise representable request from running.
 - **`POST /v1/images/generations`**: Image generation interface compatible with OpenAI clients.
   - **Model**: Omit `model` to use each Gemini account's own default model; naming a model unavailable on any client returns `400` instead of silently switching.
   - **Prompt & Aspect Ratio**: Uses the live Gemini image-generation tool flag with native aspect-ratio options (`1:1`, `16:9`, `9:16`, `4:3`, `3:4`, or standard OpenAI sizes mapped to them).
-  - **Output Formats**: Returns generated images as `b64_json` or token-authenticated `url`.
-  - **Quality**: Supports resolution/quality selection (`1k`, `2k`, `4k`, `auto`) as prompt guidance.
+  - **Output Formats**: Returns generated images as `b64_json` (default) or token-authenticated `url`.
+  - **Options**: Supports `n` (1-10) and `style` (`vivid` or `natural`) as prompt guidance.
+  - **Quality**: Accepts `1k`, `2k`, `4k`, `auto`, `standard`, and `hd`; only `1k`, `2k`, and `4k`
+    add resolution guidance to the prompt.
 
 ### Advanced Endpoints
 
 - **`POST /v1/responses`**: Supports current `text.format` structured output (`text`,
-  `json_object` and `json_schema`), external/inline file inputs, generated images, and tool
-  calls. Files API `file_id` references are rejected because this wrapper does not expose an
-  OpenAI Files API.
+  `json_object` and `json_schema`), external/inline file inputs, generated images (including the
+  `image_generation` tool and `image_generation_call` output items), and tool calls. Files API
+  `file_id` references are rejected because this wrapper does not expose an OpenAI Files API.
+  Earlier turns referenced by `previous_response_id` or `conversation` are also rejected with
+  `400`; send those turns, including each response's output items, in `input` instead.
 
 Schema enforcement follows OpenAI's own guarantee. With `strict: true`, a reply that does not
 match the schema is an error. With `strict: false` or JSON mode, only a best effort is promised,
@@ -213,18 +227,27 @@ type names, `nullable`) and is translated to JSON Schema before use; `responseJs
 already JSON Schema and is validated as such. `toolConfig.functionCallingConfig.allowedFunctionNames`
 narrows the tool list only in the `ANY` and `VALIDATED` modes that act on it.
 
+### Gemini-Native Endpoints
+
+- **`GET /v1/models`**: Lists available models in Gemini API format when authenticated with
+  `x-goog-api-key` or `key=`.
+- **`GET /v1/models/{model}`**: Returns information for one model.
+- **`POST /v1/models/{model}:generateContent`**: Non-streaming Gemini generation.
+- **`POST /v1/models/{model}:streamGenerateContent`**: Streaming Gemini generation (SSE).
+
+These endpoints use the stable Gemini API `v1` paths used by Google's Gen AI SDKs, along with
+Gemini's request/response wire format and error envelope. Images generated on this surface are
+returned as `inlineData` parts, while generated videos and audio are returned as links in the
+reply text.
+
 ### Utility Endpoints
 
 - **`GET /health`**: Readiness endpoint. Conversation storage failures always return HTTP 503.
   Client failures follow the configured `gemini.guest_mode` health policy; the default
   `adaptive` policy returns 503 only when every Gemini client is unhealthy.
-- **`GET /media/{filename}`**: Internal endpoint to serve generated media. Requires a valid token (automatically included in image URLs returned by the API).
+- **`GET /media/{filename}`**: Internal endpoint to serve generated media. When `server.api_key` is set, requires the token automatically included in media URLs returned by the API; without an API key the route is open.
 
 ## Docker Deployment
-
-> [!NOTE]
-> This fork publishes its own image at `ghcr.io/luuquangvu/gemini-fastapi:latest`. Use it
-> instead of the upstream image shown in the examples below if you want this fork's changes.
 
 ### Build the Image Locally
 
@@ -271,10 +294,10 @@ Create a `docker-compose.yml` file:
 ```yaml
 services:
   gemini-fastapi:
+    container_name: gemini-fastapi
     image: ghcr.io/luuquangvu/gemini-fastapi:latest
     ports:
-      - "8000:8000"
-    shm_size: "1gb" # Extra /dev/shm for the Chrome BotGuard sidecar
+      - 8000:8000
     volumes:
       # - ./config:/app/config      # Uncomment to use a custom config file
       # - ./certs:/app/certs        # Uncomment to enable HTTPS with your certs
@@ -289,7 +312,8 @@ services:
       # copied from a signed-in request — not only individual cookie values.
       - CONFIG_GEMINI__CLIENTS__0__COOKIES=${COOKIES}
       - GEMINI_COOKIE_PATH=/app/cache # must match the cache volume mount above
-    restart: on-failure:3 # Avoid retrying too many times
+    restart: unless-stopped
+    pull_policy: always
 ```
 
 Then run:
@@ -317,7 +341,7 @@ unavailable until the permissions are fixed.
 
 The server reads a YAML configuration file located at `config/config.yaml`.
 
-For details on each configuration option, refer to the comments in the [`config/config.yaml`](https://github.com/Nativu5/Gemini-FastAPI/blob/main/config/config.yaml) file.
+For details on each configuration option, refer to the comments in the [`config/config.yaml`](config/config.yaml) file.
 
 ### Environment Variable Overrides
 
@@ -343,8 +367,17 @@ export CONFIG_GEMINI__CLIENTS__0__PROXY="socks5://127.0.0.1:1080"
 export CONFIG_GEMINI__CLIENTS__0__IMPERSONATE="chrome"
 
 
-# Override conversation storage size limit
+# Override conversation storage size limit and local retention
 export CONFIG_STORAGE__MAX_SIZE=268435456  # 256 MB
+export CONFIG_STORAGE__RETENTION_DAYS=14   # 0 keeps local conversations forever
+
+# Override chat mode and auto-delete TTL
+export CONFIG_GEMINI__CHAT_MODE="normal"       # "normal", "temporary", or "auto_delete"
+export CONFIG_GEMINI__AUTO_DELETE_TTL=86400    # seconds, only for "auto_delete"
+
+# Allow server-side fetches of private/loopback URLs (SSRF risk; false blocks them)
+export CONFIG_GEMINI__ALLOW_PRIVATE_URL_FETCH=false
+export CONFIG_GEMINI__URL_FETCH_TIMEOUT=15
 
 # Override the local HTTP-body resource guard (0 disables it)
 export CONFIG_SERVER__MAX_REQUEST_BODY_BYTES=268435456
@@ -386,14 +419,27 @@ gemini:
 
 ### Chat Session Mode
 
-You can control whether requests use normal Google chats or Google's temporary chat mode:
+`gemini.chat_mode` controls what happens to the chats the server opens in your Google account:
+
+| Mode               | Kept in the Google account  | Context across turns |
+| ------------------ | --------------------------- | -------------------- |
+| `normal` (default) | Yes, until you delete it    | Reliable             |
+| `temporary`        | Never saved                 | Best effort          |
+| `auto_delete`      | Yes, then deleted once idle | Reliable             |
 
 ```yaml
 gemini:
-  chat_mode: "normal" # "normal" or "temporary"
+  chat_mode: "normal" # "normal", "temporary", or "auto_delete"
+  auto_delete_ttl: 86400 # Idle seconds before an "auto_delete" chat is deleted (minimum 60)
   guest_mode: "adaptive" # "strict", "adaptive", or "permissive"
   max_chars_per_request: 1000000
 ```
+
+With `auto_delete`, the server uses normal chats for reliable context, then deletes them from both
+the Google account and local LMDB after `auto_delete_ttl` seconds without a request. Only
+conversations created in this mode are deleted from Google; generated media expires on the same
+TTL while this mode is active. Standard (`normal`) conversations are kept locally according to
+`storage.retention_days` (default 14 days, `0` disables cleanup) and are never deleted from Google.
 
 With `temporary`, conversations are not saved to the Google account. A temporary chat is still
 continuable for as long as Google keeps the window open, so session reuse and conversation
@@ -446,21 +492,24 @@ The `guest_mode` setting controls how those unhealthy clients affect the readine
 All three modes log unhealthy clients. Conversation storage failures still return HTTP 503
 regardless of `guest_mode`.
 
-Otherwise this applies **only** in temporary mode. A normal chat opened by an authenticated
-client is kept by Google until you delete it, so its metadata stays reusable indefinitely and
-across restarts.
+A normal chat opened by an authenticated client is kept by Google until you delete it, so its
+metadata stays reusable indefinitely and across restarts. In `auto_delete` mode, chats are normal
+chats until they expire, at which point they are deleted from both Google and local storage. The
+in-memory window tracking and full-history replay fallback apply to `temporary` chats and guest
+sessions.
 
 > [!WARNING]
 > Google can close a temporary chat window at any time, without notice and mid-conversation.
 > When that happens the reply may come back without the earlier context instead of raising an
 > error, so the loss can be silent. The server replays the full history into a fresh chat when
-> it can detect the chat is gone, but detection is not guaranteed. Prefer `normal` for long or
-> context-sensitive conversations, and treat `temporary` as best-effort continuity.
+> it can detect the chat is gone, but detection is not guaranteed. Prefer `normal` or
+> `auto_delete` for long or context-sensitive conversations, and treat `temporary` as best-effort
+> continuity.
 
 Because temporary chats accept a smaller payload, the server applies an additional 10% reduction
 on top of the standard safety margin, so the effective input limit becomes 81% of
 `max_chars_per_request` instead of 90%. Input exceeding the effective limit is still sent as a
-`message.txt` attachment in both modes.
+`message.txt` attachment in every chat mode.
 
 Environment variable equivalent:
 
@@ -476,12 +525,11 @@ the models its own account may use and builds the request headers for them at ru
 launched model is served as soon as Google offers it. `GET /v1/models` lists what the running
 clients can actually serve.
 
-Requests may name a model by its canonical name (currently `gemini-pro`, `gemini-flash` and
-`gemini-flash-lite`), by an alias or display name (`pro`, `Flash Lite`) or by its internal id;
-all forms resolve to the same conversation history. Call `GET /v1/models` for the list your own
-accounts see - the names come from Google, not from this project. Only discovered models are
-served: a name no client offers is rejected with `400` rather than quietly answered by a
-different model.
+Requests may name a model by the canonical name returned by `GET /v1/models`, by an alias or
+display name, or by its internal id; all forms resolve to the same conversation history. Model
+names come from Google and change as new models are released, so use `GET /v1/models` for the list
+your own accounts actually see rather than hardcoding names. Only discovered models are served: a
+name no client offers is rejected with `400` rather than quietly answered by a different model.
 
 > [!NOTE]
 > The `models` and `model_strategy` settings are gone, as is any use of the library's removed
@@ -492,8 +540,10 @@ different model.
 
 ## Acknowledgments
 
-- [HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API) - The underlying Gemini web API client
-- [zhiyu1998/Gemi2Api-Server](https://github.com/zhiyu1998/Gemi2Api-Server) - This project originated from this repository. After extensive refactoring and engineering improvements, it has evolved into an independent project, featuring multi-turn conversation reuse among other enhancements. Special thanks for the inspiration and foundational work provided.
+- [Nativu5/Gemini-FastAPI](https://github.com/Nativu5/Gemini-FastAPI) - The upstream project this repository is forked from. This fork is maintained with the latest features, including experimental features that are not (or not yet) available upstream.
+- [HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API) - The original underlying Gemini web API client.
+- [luuquangvu/Gemini-API](https://github.com/luuquangvu/Gemini-API) - Fork of the Gemini web API client pinned by this project for the live `processSession` transport, BotGuard sidecar, and media tools.
+- [zhiyu1998/Gemi2Api-Server](https://github.com/zhiyu1998/Gemi2Api-Server) - Original project from which the upstream originated. After extensive refactoring and engineering improvements, it evolved into an independent project featuring multi-turn conversation reuse among other enhancements. Thanks for the inspiration and foundational work.
 
 ## Disclaimer
 
