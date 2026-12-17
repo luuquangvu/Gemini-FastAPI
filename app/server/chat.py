@@ -2743,8 +2743,8 @@ async def create_chat_completion(
         to_send = input_msgs
 
         logger.debug(
-            f"Reused session {reprlib.repr(session.metadata)} - "
-            f"sending {len(input_msgs)} prepared messages."
+            f"Reused session {reprlib.repr(session.metadata)}"
+            f" - sending {len(to_send)} prepared messages."
         )
     else:
         try:
