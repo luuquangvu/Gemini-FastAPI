@@ -31,7 +31,6 @@ class GeminiClientWrapper(GeminiClient):
         self._cfg_impersonate: str | None = kwargs.pop("impersonate", None)
         super().__init__(cookies=cookies or None, **kwargs)
         self.id = client_id
-        self._initialized = False
         self._signed_out_warned = False
         # Chat id of the last conversation this client opened, its kind unverified. Google closes
         # an ephemeral window as soon as another conversation is created, so for those chats this
@@ -58,11 +57,9 @@ class GeminiClientWrapper(GeminiClient):
             init_kwargs["impersonate"] = self._cfg_impersonate
         try:
             await super().init(**init_kwargs)
-            self._initialized = True
             self.latest_chat_cid = None
             self._warn_if_guest()
         except Exception:
-            self._initialized = False
             logger.exception(f"Failed to initialize GeminiClient {self.id}")
             raise
 
@@ -83,11 +80,12 @@ class GeminiClientWrapper(GeminiClient):
     def is_healthy(self) -> bool:
         """Check if the client is healthy.
 
-        A client is healthy if it is active (running or initialized with auto-close)
-        and the account status is available.
+        A stopped client is still healthy: it may have been closed on purpose after a
+        stream failure to reinitialize into a fresh backend session, and the pool
+        restarts it lazily on the next acquire. Only an account status other than
+        available (for example a guest session after rejected cookies) is unhealthy.
         """
-        is_active = self._running or (self.auto_close and self._initialized)
-        return is_active and self.account_status == AccountStatus.AVAILABLE
+        return self.account_status == AccountStatus.AVAILABLE
 
     def is_guest(self) -> bool:
         """Whether this client talks to Google without an account.
