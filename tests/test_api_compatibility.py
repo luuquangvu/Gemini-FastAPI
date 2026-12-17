@@ -1032,17 +1032,55 @@ def _weather_tool(*, strict: bool | None = None, parameters: dict | None = None)
     )
 
 
-def test_a_call_to_an_undeclared_tool_is_rejected():
-    """A reply may only call the tools the request declared."""
-    with pytest.raises(ToolCallValidationError):
-        process_llm_output(None, TOOL_CALL_OUTPUT, None, ())
-    with pytest.raises(ToolCallValidationError):
-        process_llm_output(
-            None,
-            TOOL_CALL_OUTPUT,
-            None,
-            [FunctionTool(type="function", name="get_time")],
-        )
+@pytest.mark.parametrize(
+    "tools",
+    [
+        (),
+        [FunctionTool(type="function", name="get_time")],
+    ],
+)
+def test_an_undeclared_tool_call_is_dropped_with_a_warning(tools):
+    """An undeclared call is ignored instead of failing the whole reply."""
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message.record["message"])))
+    try:
+        _, visible, _, tool_calls = process_llm_output(None, TOOL_CALL_OUTPUT, None, tools)
+    finally:
+        logger.remove(sink)
+
+    assert visible == ""
+    assert tool_calls == []
+    assert any(
+        "Dropping tool call 'get_weather'" in message and "does not offer" in message
+        for message in messages
+    )
+
+
+def test_an_undeclared_tool_call_keeps_declared_calls_in_the_same_reply():
+    """Other calls in the same block still reach the client."""
+    raw = (
+        "[ToolCalls]"
+        "[Call:get_weather][CallParameter:city]Hanoi[/CallParameter][/Call]"
+        "[Call:personal_context:retrieve_personal_data]"
+        "[CallParameter:query]my parking spot[/CallParameter][/Call]"
+        "[Call:get_time][/Call]"
+        "[/ToolCalls]"
+    )
+    get_time = FunctionTool(type="function", name="get_time")
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message.record["message"])))
+    try:
+        visible, tool_calls = extract_tool_calls(raw, [_weather_tool(), get_time])
+    finally:
+        logger.remove(sink)
+
+    assert visible == ""
+    assert [call.function.name for call in tool_calls] == ["get_weather", "get_time"]
+    assert msgspec.json.decode(tool_calls[0].function.arguments) == {"city": "Hanoi"}
+    assert any(
+        "Dropping tool call 'personal_context:retrieve_personal_data'" in message
+        for message in messages
+    )
 
 
 def test_a_call_to_a_declared_tool_is_accepted():

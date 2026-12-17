@@ -309,10 +309,9 @@ class StructuredOutputValidationError(ValueError):
 
 
 class ToolCallValidationError(ValueError):
-    """Raised when a tool call the request does not allow is returned.
+    """Raised when a tool call is disallowed by `tool_choice` or breaks a strict schema.
 
-    A call names a tool the request does not offer, or its arguments break a strict one's
-    parameter schema.
+    Calls to tools the request does not offer are dropped with a warning instead.
     """
 
 
@@ -721,8 +720,8 @@ def _process_tools_internal(
     """Extract tool metadata and return text stripped of technical markers.
 
     Tagged arguments preserve JSON-compatible types and receive deterministic call IDs. When
-    `tools` is given, a call must name one of them and its arguments are checked against that
-    tool's parameter schema.
+    `tools` is given, a call to a tool not named there is dropped with a warning, while calls
+    to declared tools have their arguments checked against that tool's parameter schema.
     """
     if not text:
         return text, []
@@ -741,9 +740,8 @@ def _process_tools_internal(
         raw_args = unescape_text(raw_args)
 
         if offered is not None and name not in offered:
-            raise ToolCallValidationError(
-                f"The model called {name!r}, which the request does not offer"
-            )
+            logger.warning(f"Dropping tool call {name!r}, which the request does not offer")
+            return
 
         # Leftovers mean the call was cut short: drop it rather than emit partial arguments.
         residue = TAGGED_ARG_RE.sub("", raw_args).strip()
@@ -753,7 +751,7 @@ def _process_tools_internal(
             )
             return
 
-        fn = offered[name] if offered is not None else None
+        fn = offered.get(name) if offered is not None else None
         subject = f"Arguments of tool call {name!r}"
         validator = (
             _schema_validator(fn.parameters, subject) if fn is not None and fn.parameters else None
@@ -1081,7 +1079,8 @@ def process_llm_output(
 
     Unwraps structured JSON fences and prepares clean text for display and storage.
     Returns: (thoughts, visible_text, storage_output, tool_calls).
-    Raises `ToolCallValidationError` for a call `tools` and `tool_choice` do not allow.
+    Raises `ToolCallValidationError` for a call disallowed by `tool_choice` or breaking a
+    strict tool schema. Calls to tools not in `tools` are dropped with a warning.
     """
     # One regex budget for the whole reply, shared by every tool call and the response format.
     deadline_token = _schema_regex_deadline.set(time.monotonic() + SCHEMA_REGEX_BUDGET_SECONDS)
@@ -1089,9 +1088,16 @@ def process_llm_output(
         if thoughts:
             thoughts = thoughts.strip()
 
-        visible_output, tool_calls = extract_tool_calls(
-            raw_text, () if tool_choice == "none" else tools
-        )
+        if tool_choice == "none":
+            visible_output, detected = extract_tool_calls(raw_text)
+            if detected:
+                name = detected[0].function.name
+                raise ToolCallValidationError(
+                    f"The model called {name!r}, which the request does not offer"
+                )
+            tool_calls: list[AppToolCall] = []
+        else:
+            visible_output, tool_calls = extract_tool_calls(raw_text, tools)
         if tool_calls:
             logger.debug(f"Detected {len(tool_calls)} tool call(s) in model output.")
 
