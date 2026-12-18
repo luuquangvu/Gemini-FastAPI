@@ -146,6 +146,15 @@ class GeminiConfig(BaseModel):
     close_delay: int = Field(
         default=900, ge=30, description="Inactivity delay in seconds before auto-closing"
     )
+    client_idle_reinit_seconds: int = Field(
+        default=86400,
+        ge=0,
+        description=(
+            "Close and reinitialize a Gemini client before its next prompt after this many "
+            "seconds without activity, refreshing init-time values such as build_label and "
+            "server_token (0 disables idle reinitialization; default: 86400s / 24h)"
+        ),
+    )
     thinking_level: ThinkingLevel | None = Field(
         default=None,
         description=(

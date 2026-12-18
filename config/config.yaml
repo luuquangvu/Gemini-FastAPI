@@ -37,6 +37,7 @@ gemini:
   refresh_interval: 600 # Refresh interval in seconds (Not less than 60s)
   auto_close: false # Automatically close Gemini session after inactivity
   close_delay: 900 # Inactivity delay in seconds before auto-closing (Not less than 30s)
+  client_idle_reinit_seconds: 86400 # Reinitialize a client before its next prompt after idle seconds (0 disables)
   thinking_level: "auto" # "auto" (default, send no thinking level), "low", "medium", or "high"
   max_chars_per_request: 1000000 # Maximum characters Gemini Web accepts per request. Non-pro users might have a lower limit
   allow_private_url_fetch: false # Allow server-side fetching of private/loopback image URLs (SSRF risk; default blocks them)

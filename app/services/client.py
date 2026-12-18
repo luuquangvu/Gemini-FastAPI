@@ -2,6 +2,7 @@
 
 import inspect
 import io
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,12 @@ class GeminiClientWrapper(GeminiClient):
         super().__init__(cookies=cookies or None, **kwargs)
         self.id = client_id
         self._signed_out_warned = False
+        # Wall-clock time of the last prompt request routed to this client. Used by the pool to
+        # refresh init settings by closing and reinitializing the client after a long idle period.
+        self.last_prompt_time: float | None = None
+        # Baseline for clients that have not served a prompt yet: startup-initialized clients
+        # must also be refreshed before their first prompt if they sat idle past the threshold.
+        self.last_init_time: float = time.time()
         # Chat id of the last conversation this client opened, its kind unverified. Google closes
         # an ephemeral window as soon as another conversation is created, so for those chats this
         # is the only cid still continuable. In memory and cleared on every (re)initialization:
@@ -64,6 +71,7 @@ class GeminiClientWrapper(GeminiClient):
         try:
             await super().init(**init_kwargs)
             self.latest_chat_cid = None
+            self.last_init_time = time.time()
             self._warn_if_guest()
         except Exception:
             logger.exception(f"Failed to initialize GeminiClient {self.id}")

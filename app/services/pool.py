@@ -2,6 +2,7 @@
 
 import asyncio
 import random
+import time
 from collections import deque
 
 from loguru import logger
@@ -77,7 +78,7 @@ class GeminiClientPool(metaclass=Singleton):
             client = self._id_map.get(client_id)
             if not client:
                 raise ValueError(f"Client id {client_id} not found")
-            if await self._ensure_client_ready(client):
+            if await self._ensure_client_ready(client, for_prompt=True):
                 return client
             raise RuntimeError(
                 f"Gemini client {client_id} is not running and could not be restarted"
@@ -93,7 +94,7 @@ class GeminiClientPool(metaclass=Singleton):
                 # Rechecked after readiness: a restart can itself land in a guest session.
                 if account_only and client.is_guest():
                     continue
-                if await self._ensure_client_ready(client) and not (
+                if await self._ensure_client_ready(client, for_prompt=True) and not (
                     account_only and client.is_guest()
                 ):
                     return client
@@ -111,23 +112,56 @@ class GeminiClientPool(metaclass=Singleton):
             )
         raise RuntimeError("No Gemini clients are currently available")
 
-    async def _ensure_client_ready(self, client: GeminiClientWrapper) -> bool:
-        """Make sure the client is running, attempting a restart if needed."""
-        if client.running():
-            return True
+    async def _ensure_client_ready(
+        self, client: GeminiClientWrapper, *, for_prompt: bool = False
+    ) -> bool:
+        """Make sure the client is running, restarting or reinitializing it if needed.
 
+        For prompt requests, a client that has been idle for more than the threshold is closed
+        and reinitialized so its init settings and session are refreshed. The per-client lock
+        serializes this with concurrent requests and restarts, preventing duplicate close/init
+        races; the activity timestamp is updated only after the client is ready.
+        """
         lock = self._restart_locks.get(client.id)
         if lock is None:
             return False
 
         async with lock:
-            if client.running():
-                return True
+            now = time.time()
+            last_activity = client.last_init_time
+            if client.last_prompt_time is not None:
+                last_activity = max(last_activity, client.last_prompt_time)
+            idle_seconds = now - last_activity
+            reinit_after = g_config.gemini.client_idle_reinit_seconds
+            needs_idle_reinit = for_prompt and reinit_after > 0 and idle_seconds > reinit_after
 
-            if await self._init_attempt(client):
+            if needs_idle_reinit:
+                is_running = client.running()
+                action = "closing and reinitializing" if is_running else "reinitializing"
+                logger.info(
+                    f"Gemini client {client.id} idle for {idle_seconds:.0f}s "
+                    f"(over {reinit_after}s); {action}."
+                )
+                if is_running:
+                    try:
+                        await client.close()
+                    except Exception:
+                        logger.exception(
+                            f"Failed to close idle Gemini client {client.id}; "
+                            "attempting reinitialization anyway."
+                        )
+                if not await self._init_attempt(client):
+                    logger.warning(f"Failed to reinitialize idle Gemini client {client.id}.")
+                    return False
+                logger.info(f"Reinitialized Gemini client {client.id} after idle period.")
+            elif not client.running():
+                if not await self._init_attempt(client):
+                    return False
                 logger.info(f"Restarted Gemini client {client.id} after it stopped.")
-                return True
-            return False
+
+            if for_prompt:
+                client.last_prompt_time = time.time()
+            return True
 
     @property
     def clients(self) -> list[GeminiClientWrapper]:
