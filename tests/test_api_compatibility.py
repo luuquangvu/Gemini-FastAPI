@@ -1208,7 +1208,6 @@ def test_auto_close_is_off_when_the_key_is_omitted():
     config = GeminiConfig(
         clients=[GeminiClientSettings(id="a", cookies="__Secure-1PSID=x")],
         auto_refresh=True,
-        verbose=True,
     )
     assert config.auto_close is False
 

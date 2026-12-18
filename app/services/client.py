@@ -49,7 +49,7 @@ class GeminiClientWrapper(GeminiClient):
             "refresh_interval": config.refresh_interval,
             "auto_close": config.auto_close,
             "close_delay": config.close_delay,
-            "verbose": config.verbose,
+            "verbose": g_config.logging.level == "DEBUG",
         }
         if self._cfg_impersonate is not None:
             config_kwargs["impersonate"] = self._cfg_impersonate

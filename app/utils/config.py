@@ -146,7 +146,6 @@ class GeminiConfig(BaseModel):
     close_delay: int = Field(
         default=900, ge=30, description="Inactivity delay in seconds before auto-closing"
     )
-    verbose: bool = Field(True, description="Enable verbose logging for Gemini API requests")
     thinking_level: ThinkingLevel | None = Field(
         default=None,
         description=(
@@ -266,6 +265,14 @@ class LoggingConfig(BaseModel):
         default="DEBUG",
         description="Logging level",
     )
+
+    @field_validator("level", mode="before")
+    @classmethod
+    def _normalize_level(cls, value: Any) -> Any:
+        """Accept logging levels case-insensitively."""
+        if not isinstance(value, str):
+            return value
+        return value.strip().upper()
 
 
 class Config(BaseSettings):

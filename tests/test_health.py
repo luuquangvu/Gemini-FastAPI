@@ -69,6 +69,6 @@ def test_storage_initialization_failure_reports_unavailable(monkeypatch):
 
 def test_guest_mode_defaults_to_adaptive():
     """Verify default guest mode setting is adaptive."""
-    config = GeminiConfig(clients=[], auto_refresh=True, verbose=True)
+    config = GeminiConfig(clients=[], auto_refresh=True)
 
     assert config.guest_mode == GuestMode.ADAPTIVE
