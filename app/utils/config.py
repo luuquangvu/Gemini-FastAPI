@@ -135,11 +135,6 @@ class GeminiConfig(BaseModel):
     timeout: int = Field(default=450, ge=30, description="Init timeout in seconds")
     watchdog_timeout: int = Field(default=120, ge=30, description="Watchdog timeout in seconds")
     auto_refresh: bool = Field(True, description="Enable auto-refresh for Gemini sessions")
-    refresh_interval: int = Field(
-        default=600,
-        ge=60,
-        description="Interval in seconds to refresh Gemini sessions (Not less than 60s)",
-    )
     auto_close: bool = Field(
         default=False, description="Enable auto-close for Gemini sessions after inactivity"
     )

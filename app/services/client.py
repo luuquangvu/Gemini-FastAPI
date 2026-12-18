@@ -53,7 +53,6 @@ class GeminiClientWrapper(GeminiClient):
             "timeout": config.timeout,
             "watchdog_timeout": config.watchdog_timeout,
             "auto_refresh": config.auto_refresh,
-            "refresh_interval": config.refresh_interval,
             "auto_close": config.auto_close,
             "close_delay": config.close_delay,
             "verbose": g_config.logging.level == "DEBUG",

@@ -34,7 +34,6 @@ gemini:
   timeout: 450 # Init timeout in seconds (Not less than 30s)
   watchdog_timeout: 120 # Watchdog timeout in seconds (Not less than 30s)
   auto_refresh: true # Auto-refresh session cookies
-  refresh_interval: 600 # Refresh interval in seconds (Not less than 60s)
   auto_close: false # Automatically close Gemini session after inactivity
   close_delay: 900 # Inactivity delay in seconds before auto-closing (Not less than 30s)
   client_idle_reinit_seconds: 86400 # Reinitialize a client before its next prompt after idle seconds (0 disables)
