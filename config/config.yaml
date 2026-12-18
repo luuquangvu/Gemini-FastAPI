@@ -58,7 +58,7 @@ gemini:
 storage:
   path: "data/lmdb" # Database storage path
   media_path: "data/media" # Media storage path
-  max_size: 268435456 # Maximum database size (256 MB)
+  max_size: 1073741824 # Maximum database size (1 GB)
   # Number of days to retain standard conversations in local LMDB before cleanup (0 disables cleanup).
   # Purges local database and media storage only; does not delete conversations from Google accounts.
   # (For remote Google conversation cleanup, see gemini.chat_mode: "auto_delete" and gemini.auto_delete_ttl).
