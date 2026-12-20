@@ -55,7 +55,8 @@ class GeminiClientPool(metaclass=Singleton):
             await self._init_one(client)
 
             if i < len(clients_to_init) - 1:
-                delay = random.uniform(60, 120)  # Stagger next by 1-2 minutes to avoid 429 errors
+                # Stagger next by 90-180 seconds to reduce 429 errors
+                delay = random.uniform(90, 180)
                 logger.info(f"Staggering next initialization by {delay:.2f}s")
                 await asyncio.sleep(delay)
 
