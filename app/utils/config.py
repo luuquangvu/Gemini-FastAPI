@@ -75,6 +75,14 @@ class GeminiClientSettings(BaseModel):
         default=None,
         description="Browser impersonation target for curl_cffi. None uses library default",
     )
+    authuser: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Google account index for multi-account sessions (0 is the first account). "
+            "None uses the library default"
+        ),
+    )
 
     @field_validator("cookies")
     @classmethod
@@ -95,6 +103,15 @@ class GeminiClientSettings(BaseModel):
             return None
         stripped = value.strip()
         return stripped or None
+
+    @field_validator("authuser", mode="before")
+    @classmethod
+    def _blank_authuser_to_none(cls, value: Any) -> Any:
+        """Normalize empty or whitespace-only strings to None."""
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
 
     @field_validator("impersonate")
     @classmethod

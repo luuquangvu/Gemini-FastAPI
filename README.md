@@ -128,6 +128,7 @@ gemini:
       cookies: "<PASTE THE COMPLETE COOKIE HEADER VALUE FROM DEVTOOLS HERE>"
       proxy: null # Optional proxy URL (null/empty keeps direct connection)
       impersonate: null # Optional browser impersonation target (null uses library default)
+      authuser: null # Optional Google account index (null uses library default)
 ```
 
 > [!NOTE]
@@ -366,6 +367,9 @@ export CONFIG_GEMINI__CLIENTS__0__PROXY="socks5://127.0.0.1:1080"
 # Override browser impersonation for client 0
 export CONFIG_GEMINI__CLIENTS__0__IMPERSONATE="chrome"
 
+# Override Google account index for client 0 (optional, 0 is the first account)
+export CONFIG_GEMINI__CLIENTS__0__AUTHUSER=0
+
 
 # Override conversation storage size limit and local retention
 export CONFIG_STORAGE__MAX_SIZE=268435456  # 256 MB
@@ -415,6 +419,24 @@ gemini:
       impersonate: "chrome" # Use Chrome fingerprint
     - id: "client-b"
       impersonate: null # Use library default
+```
+
+### Google Account Selection
+
+When a signed-in browser session has multiple Google accounts, each client can optionally set
+`authuser` to choose which account (in sign-in order) Gemini Web should use. `0` selects the first
+account, `1` the second, and so on.
+
+- Set to `null` (default) to omit the option and let the upstream library use its default (`0`).
+- Set to any non-negative integer (`0`, `1`, `2`, ...). Negative values are rejected at startup.
+
+```yaml
+gemini:
+  clients:
+    - id: "client-a"
+      authuser: 1 # Use the second signed-in Google account
+    - id: "client-b"
+      authuser: null # Use library default (first account)
 ```
 
 ### Chat Session Mode

@@ -31,6 +31,7 @@ class GeminiClientWrapper(GeminiClient):
     def __init__(self, client_id: str, cookies: str | None, **kwargs):
         """Initialize client wrapper with client ID and custom configuration options."""
         self._cfg_impersonate: str | None = kwargs.pop("impersonate", None)
+        self._cfg_authuser: int | None = kwargs.pop("authuser", None)
         super().__init__(cookies=cookies or None, **kwargs)
         self.id = client_id
         self._signed_out_warned = False
@@ -59,6 +60,8 @@ class GeminiClientWrapper(GeminiClient):
         }
         if self._cfg_impersonate is not None:
             config_kwargs["impersonate"] = self._cfg_impersonate
+        if self._cfg_authuser is not None:
+            config_kwargs["authuser"] = self._cfg_authuser
         positional_kwargs: dict[str, Any] = {}
         if args:
             signature = inspect.signature(GeminiClient.init)

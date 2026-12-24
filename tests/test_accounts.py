@@ -28,6 +28,47 @@ def test_blank_cookies_is_a_guest():
     assert GeminiClientSettings(id="a").cookies is None
 
 
+def test_authuser_defaults_to_none_and_accepts_non_negative_indices():
+    """Authuser is optional; any non-negative account index is accepted."""
+    assert GeminiClientSettings(id="a").authuser is None
+    assert GeminiClientSettings(id="a", authuser=0).authuser == 0
+    assert GeminiClientSettings(id="a", authuser=1).authuser == 1
+    assert GeminiClientSettings(id="a", authuser=2).authuser == 2
+    assert GeminiClientSettings.model_validate({"id": "a", "authuser": "2"}).authuser == 2
+
+
+def test_authuser_blank_string_is_none_and_negative_is_rejected():
+    """Blank authuser falls back to the library default; negative indices are invalid."""
+    assert GeminiClientSettings.model_validate({"id": "a", "authuser": ""}).authuser is None
+    assert GeminiClientSettings.model_validate({"id": "a", "authuser": "   "}).authuser is None
+    with pytest.raises(ValidationError):
+        GeminiClientSettings(id="a", authuser=-1)
+
+
+def test_wrapper_omits_authuser_when_none_and_forwards_explicit_index(monkeypatch):
+    """None must not be passed upstream; explicit indices are passed to GeminiClient.init."""
+    import asyncio
+
+    from gemini_webapi import GeminiClient
+
+    from app.services.client import GeminiClientWrapper
+
+    captured: list[dict[str, object]] = []
+
+    async def fake_init(self, **kwargs):
+        captured.append(kwargs)
+
+    monkeypatch.setattr(GeminiClient, "init", fake_init)
+
+    default_client = GeminiClientWrapper("a", "__Secure-1PSID=x", authuser=None, impersonate=None)
+    explicit_client = GeminiClientWrapper("b", "__Secure-1PSID=y", authuser=2, impersonate=None)
+    asyncio.run(default_client.init())
+    asyncio.run(explicit_client.init())
+
+    assert "authuser" not in captured[0]
+    assert captured[1]["authuser"] == 2
+
+
 def test_legacy_secure_1psid_key_is_rejected():
     """The removed secure_1psid key stops startup instead of leaving a guest client."""
     with pytest.raises(ValidationError):
