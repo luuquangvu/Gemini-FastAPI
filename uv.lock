@@ -266,8 +266,8 @@ dev = [{ name = "gemini-fastapi", extras = ["dev"] }]
 
 [[package]]
 name = "gemini-webapi"
-version = "0.0.post292"
-source = { git = "https://github.com/luuquangvu/Gemini-API.git?branch=feat%2Flive-web-migration-media-tools#0a5eae3b99bca0fd2c7089e94ab65779f3b21b28" }
+version = "0.0.post293"
+source = { git = "https://github.com/luuquangvu/Gemini-API.git?branch=feat%2Flive-web-migration-media-tools#c78b060c214c135eb19b7e44a0485b7072ec1440" }
 dependencies = [
     { name = "curl-cffi" },
     { name = "loguru" },
