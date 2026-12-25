@@ -3,13 +3,14 @@
 import inspect
 import io
 import time
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
 
 import msgspec
 from gemini_webapi import GeminiClient
 from gemini_webapi.constants import AccountStatus
-from gemini_webapi.types import AvailableModel
+from gemini_webapi.types import AvailableModel, ModelOutput
 from loguru import logger
 
 from app.models import AppMessage
@@ -41,6 +42,7 @@ class GeminiClientWrapper(GeminiClient):
         # Baseline for clients that have not served a prompt yet: startup-initialized clients
         # must also be refreshed before their first prompt if they sat idle past the threshold.
         self.last_init_time: float = time.time()
+        self._active_prompts: int = 0
         # Chat id of the last conversation this client opened, its kind unverified. Google closes
         # an ephemeral window as soon as another conversation is created, so for those chats this
         # is the only cid still continuable. In memory and cleared on every (re)initialization:
@@ -78,6 +80,31 @@ class GeminiClientWrapper(GeminiClient):
         except Exception:
             logger.exception(f"Failed to initialize GeminiClient {self.id}")
             raise
+
+    async def generate_content(self, *args: Any, **kwargs: Any) -> ModelOutput:
+        """Track prompt activity until the non-streaming response finishes."""
+        self._active_prompts += 1
+        try:
+            return await super().generate_content(*args, **kwargs)
+        finally:
+            self._active_prompts -= 1
+            self.last_prompt_time = time.time()
+
+    async def generate_content_stream(
+        self, *args: Any, **kwargs: Any
+    ) -> AsyncGenerator[ModelOutput]:
+        """Track prompt activity until the stream finishes or is closed."""
+        self._active_prompts += 1
+        try:
+            async for output in super().generate_content_stream(*args, **kwargs):
+                yield output
+        finally:
+            self._active_prompts -= 1
+            self.last_prompt_time = time.time()
+
+    def has_active_prompt(self) -> bool:
+        """Whether a prompt generation is still in progress on this client."""
+        return self._active_prompts > 0
 
     def _warn_if_guest(self) -> None:
         """Warn once that Google no longer accepts this client's cookies."""
