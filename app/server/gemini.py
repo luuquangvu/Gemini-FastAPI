@@ -72,6 +72,8 @@ from app.server.chat import (
 from app.server.middleware import (
     get_media_store_dir,
     get_temp_dir,
+    upstream_http_error,
+    upstream_stream_error,
     verify_gemini_api_key,
 )
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
@@ -655,8 +657,7 @@ async def gemini_generate_content(
             session = client.start_chat(model=client.usable_model(model_obj))
         except Exception as e:
             logger.exception("[Gemini API] Failed to prepare session")
-            err = _to_gemini_error(503, str(e), "UNAVAILABLE")
-            return JSONResponse(status_code=503, content=err.model_dump(mode="json"))
+            raise upstream_http_error(e, fallback=503) from e
         to_send = msgs
 
     try:
@@ -666,8 +667,7 @@ async def gemini_generate_content(
         return JSONResponse(status_code=400, content=err.model_dump(mode="json"))
     except Exception as exc:
         logger.exception("[Gemini API] Failed to prepare conversation")
-        err = _to_gemini_error(503, str(exc), "UNAVAILABLE")
-        return JSONResponse(status_code=503, content=err.model_dump(mode="json"))
+        raise upstream_http_error(exc, fallback=503) from exc
 
     try:
         assert session is not None
@@ -693,8 +693,7 @@ async def gemini_generate_content(
         )
     except Exception as e:
         logger.exception("[Gemini API] Gemini call failed")
-        err = _to_gemini_error(502, str(e), "INTERNAL")
-        return JSONResponse(status_code=502, content=err.model_dump(mode="json"))
+        raise upstream_http_error(e) from e
 
     try:
         assert isinstance(resp, ModelOutput)
@@ -824,8 +823,7 @@ async def gemini_stream_generate_content(
             session = client.start_chat(model=client.usable_model(model_obj))
         except Exception as e:
             logger.exception("[Gemini API] Failed to prepare streaming session")
-            err = _to_gemini_error(503, str(e), "UNAVAILABLE")
-            return JSONResponse(status_code=503, content=err.model_dump(mode="json"))
+            raise upstream_http_error(e, fallback=503) from e
         to_send = msgs
 
     try:
@@ -835,8 +833,7 @@ async def gemini_stream_generate_content(
         return JSONResponse(status_code=400, content=err.model_dump(mode="json"))
     except Exception as exc:
         logger.exception("[Gemini API] Failed to prepare conversation")
-        err = _to_gemini_error(503, str(exc), "UNAVAILABLE")
-        return JSONResponse(status_code=503, content=err.model_dump(mode="json"))
+        raise upstream_http_error(exc, fallback=503) from exc
 
     try:
         assert session is not None
@@ -859,8 +856,7 @@ async def gemini_stream_generate_content(
         )
     except Exception as e:
         logger.exception("[Gemini API] Gemini streaming call failed")
-        err = _to_gemini_error(502, str(e), "INTERNAL")
-        return JSONResponse(status_code=502, content=err.model_dump(mode="json"))
+        raise upstream_http_error(e) from e
 
     return _create_gemini_streaming_response(
         generator=generator,
@@ -950,8 +946,7 @@ def _create_gemini_streaming_response(
 
         except Exception as e:
             logger.exception(f"[Gemini API] Streaming error: {e}")
-            err_resp = _to_gemini_error(500, "Streaming error occurred.", "INTERNAL")
-            err_payload = msgspec.json.encode(err_resp.model_dump(mode="json")).decode("utf-8")
+            err_payload = msgspec.json.encode(upstream_stream_error(e, google=True)).decode()
             yield f"data: {err_payload}\n\n"
             return
 

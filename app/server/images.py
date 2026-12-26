@@ -13,6 +13,7 @@ from app.server.middleware import (
     get_media_store_dir,
     get_media_token,
     get_temp_dir,
+    upstream_http_error,
     verify_api_key,
 )
 from app.services import GeminiClientPool
@@ -105,10 +106,7 @@ async def create_image(
         wrapper = await pool.acquire(require_account=True)
         session = wrapper.start_chat(model=wrapper.usable_model(resolved_model))
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Failed to acquire Gemini client: {e}",
-        ) from e
+        raise upstream_http_error(e, fallback=503) from e
 
     prompt_clean = request.prompt.strip()
     prompt_lower = prompt_clean.lower()
@@ -134,10 +132,7 @@ async def create_image(
     try:
         resp = await session.send_message(generation_prompt, **send_options)
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Gemini API error during generation: {e}",
-        ) from e
+        raise upstream_http_error(e) from e
 
     images = resp.images or []
     if not images:

@@ -191,6 +191,20 @@ level so they do not prevent an otherwise representable request from running.
   Earlier turns referenced by `previous_response_id` or `conversation` are also rejected with
   `400`; send those turns, including each response's output items, in `input` instead.
 
+For web search, send `tools: [{"type":"web_search"}]` to `/v1/responses`. This requires
+a signed-in account. `tool_choice: "none"` disables the tool. To select between search and
+image generation when both are declared, set `tool_choice` to `{"type":"web_search"}` or
+`{"type":"image_generation"}`. Search filters, location and other search options are
+unsupported and rejected. Gemini does not expose the query trace. The wrapper reports a
+`web_search_call` only when search was selected and Gemini supplied a valid web source.
+A forced search without sources fails, including when Gemini replies without citations.
+
+Both OpenAI endpoints preserve `[cite: N]` markers in text and attach `url_citation`
+annotations pointing to those markers. Structured JSON output skips annotations.
+Quota and rate limits return HTTP `429` with `Retry-After` when a future reset is known.
+Upstream authentication failures return `503` and timeouts return `504`. Once streaming
+has started, generation failures are reported in the event stream.
+
 Schema enforcement follows OpenAI's own guarantee. With `strict: true`, a reply that does not
 match the schema is an error. With `strict: false` or JSON mode, only a best effort is promised,
 so a non-conforming reply is returned as text instead of failing the request. A turn that returns
@@ -221,7 +235,9 @@ Only malformed input, or content this wrapper cannot resolve at all (an unresolv
 answering. `generationConfig.thinkingConfig.thinkingLevel` (`LOW`, `MEDIUM`, or `HIGH`) and
 `gemini.thinking_level` (`auto` by default, or `low`, `medium`, `high`) are forwarded to the live
 thinking-level control. `auto` (`null`) sends no `thinking_level` option and leaves the choice to
-Gemini.
+Gemini. On the OpenAI endpoints, `reasoning_effort` (Chat Completions) and
+`reasoning.effort` (Responses) override `gemini.thinking_level` for one request.
+Use `low`, `medium`, or `high`; omitted or null values inherit the server setting.
 
 On the Gemini surface, `generationConfig.responseSchema` is the OpenAPI 3.0 subset (uppercase
 type names, `nullable`) and is translated to JSON Schema before use; `responseJsonSchema` is

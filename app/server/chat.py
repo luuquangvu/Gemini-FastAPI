@@ -59,18 +59,23 @@ from app.models import (
     SummaryTextContent,
     ToolChoiceFunction,
     ToolChoiceTypes,
+    WebSearch,
+    WebSearchCall,
 )
 from app.server.middleware import (
     get_media_store_dir,
     get_media_token,
     get_temp_dir,
     has_google_api_key,
+    upstream_http_error,
+    upstream_stream_error,
     verify_api_key,
     verify_gemini_api_key,
     verify_request_api_key,
 )
 from app.services import GeminiClientPool, GeminiClientWrapper, LMDBConversationStore
 from app.utils import g_config
+from app.utils.citations import CitationIndex
 from app.utils.config import ChatMode, ThinkingLevel
 from app.utils.helper import (
     SCHEMA_ADHERENCE_PROMPT,
@@ -223,6 +228,7 @@ def _create_responses_standard_payload(
     full_thoughts: str | None = None,
     message_id: str | None = None,
     reason_id: str | None = None,
+    search_call: WebSearchCall | None = None,
 ) -> ResponseCreateResponse:
     """Unified factory for building ResponseCreateResponse objects."""
     message_id = message_id or f"msg_{uuid.uuid4().hex[:24]}"
@@ -266,6 +272,8 @@ def _create_responses_standard_payload(
         )
 
     output_items.extend(image_call_items)
+    if search_call:
+        output_items.append(search_call)
 
     text_config = request.text.model_copy(deep=True) if request.text else ResponseTextConfig()
     if request.response_format and request.response_format.get("type") == "json_schema":
@@ -291,6 +299,7 @@ def _create_responses_standard_payload(
         status="completed",
         usage=usage,
         metadata=request.metadata or {},
+        reasoning=request.reasoning,
         tools=serialize_tools_for_response(request.tools),
         tool_choice=serialize_tool_choice_for_response(request.tool_choice),
         text=text_config,
@@ -306,6 +315,7 @@ def _create_chat_completion_standard_payload(
     finish_reason: Literal["stop", "length", "tool_calls", "content_filter"],
     usage: dict,
     reasoning_content: str | None = None,
+    annotations: list[dict[str, Any]] | None = None,
 ) -> ChatCompletionResponse:
     """Unified factory for building Chat Completion response objects."""
     tc_converted = None
@@ -324,6 +334,7 @@ def _create_chat_completion_standard_payload(
         content=visible_output or None,
         tool_calls=tc_converted,
         reasoning_content=reasoning_content or None,
+        annotations=annotations or [],
     )
 
     return ChatCompletionResponse(
@@ -517,6 +528,7 @@ def _tool_choice_failure(
     *,
     has_images: bool = False,
     has_image_tool: bool = False,
+    has_search_result: bool = False,
 ) -> str | None:
     """Describe how the model failed a forced tool_choice, or None if it honored it.
 
@@ -526,7 +538,12 @@ def _tool_choice_failure(
     An image only discharges `required` when an image-generation tool was declared, so that an
     image Gemini volunteers on its own cannot stand in for the function call that was forced.
     """
-    if tool_choice == "required" and not tool_calls and not (has_images and has_image_tool):
+    if (
+        tool_choice == "required"
+        and not tool_calls
+        and not has_search_result
+        and not (has_images and has_image_tool)
+    ):
         return "The model did not return a required tool result"
     if (
         target_name := (
@@ -536,8 +553,13 @@ def _tool_choice_failure(
         )
     ) and all(call.function.name != target_name for call in tool_calls):
         return f"The model did not call the required function {target_name!r}"
-    if isinstance(tool_choice, ToolChoiceTypes) and not has_images:
-        return "The model did not return a required image generation result"
+    if isinstance(tool_choice, ToolChoiceTypes):
+        if tool_calls:
+            return f"The model returned a function call instead of only {tool_choice.type}"
+        if tool_choice.type == "web_search" and not has_search_result:
+            return "The model did not return sources for the required web search"
+        if tool_choice.type == "image_generation" and not has_images:
+            return "The model did not return a required image generation result"
     return None
 
 
@@ -545,9 +567,10 @@ def _tool_choice_declaration_error(
     function_names: set[str],
     has_image_tool: bool,
     tool_choice: Any,
+    has_search_tool: bool = False,
 ) -> str | None:
     """Reject forced choices that do not name a declared compatible tool."""
-    if tool_choice == "required" and not function_names and not has_image_tool:
+    if tool_choice == "required" and not (function_names or has_image_tool or has_search_tool):
         return "tool_choice='required' requires at least one tool"
     if isinstance(tool_choice, ChatCompletionNamedToolChoice):
         target_name = tool_choice.function.name
@@ -555,8 +578,30 @@ def _tool_choice_declaration_error(
             return f"tool_choice names undeclared function {target_name!r}"
     if isinstance(tool_choice, ToolChoiceFunction) and tool_choice.name not in function_names:
         return f"tool_choice names undeclared function {tool_choice.name!r}"
-    if isinstance(tool_choice, ToolChoiceTypes) and not has_image_tool:
-        return "tool_choice='image_generation' requires an image_generation tool"
+    if isinstance(tool_choice, ToolChoiceTypes):
+        if tool_choice.type == "web_search" and not has_search_tool:
+            return "tool_choice='web_search' requires a web_search tool"
+        if tool_choice.type == "image_generation" and not has_image_tool:
+            return "tool_choice='image_generation' requires an image_generation tool"
+    if has_image_tool and has_search_tool and tool_choice in (None, "auto", "required"):
+        return "Choose one of web_search and image_generation explicitly with tool_choice"
+    return None
+
+
+def _search_enabled(request: ResponseCreateRequest) -> bool:
+    """Only the selected native tool may attach a search call to the response."""
+    choice = request.tool_choice
+    if choice == "none" or isinstance(choice, ToolChoiceFunction):
+        return False
+    if isinstance(choice, ToolChoiceTypes) and choice.type != "web_search":
+        return False
+    return any(isinstance(tool, WebSearch) for tool in request.tools or ())
+
+
+def _search_call(request: ResponseCreateRequest, citations: CitationIndex) -> WebSearchCall | None:
+    """Search mode alone cannot confirm that Gemini actually used the web."""
+    if _search_enabled(request) and citations.has_sources:
+        return WebSearchCall(id=f"ws_{uuid.uuid4().hex[:24]}")
     return None
 
 
@@ -566,6 +611,8 @@ def _responses_image_generation_options(
 ) -> tuple[str | None, dict[str, str] | None]:
     """Resolve the live image tool flag and options for a Responses request."""
     if not image_tools or tool_choice == "none" or isinstance(tool_choice, ToolChoiceFunction):
+        return None, None
+    if isinstance(tool_choice, ToolChoiceTypes) and tool_choice.type != "image_generation":
         return None, None
 
     primary = image_tools[0]
@@ -773,8 +820,8 @@ def _convert_responses_to_app_messages(
                     reasoning_content=reasoning_val,
                 )
             )
-        elif isinstance(item, ImageGenerationCall):
-            # The reply text already links the image; its base64 is no use to the model as text.
+        elif isinstance(item, (ImageGenerationCall, WebSearchCall)):
+            # Built-in call metadata is already represented by the accompanying answer.
             continue
 
         else:
@@ -1191,6 +1238,24 @@ async def _restream(
         yield chunk
 
 
+async def _collect_answer(
+    output: AsyncGenerator[ModelOutput] | ModelOutput,
+) -> tuple[ModelOutput, CitationIndex]:
+    """Keep early citations when the last cumulative answer omits them."""
+    if isinstance(output, ModelOutput):
+        return output, CitationIndex(output.citations)
+    answer = None
+    citations = CitationIndex()
+    async for chunk in output:
+        citations.update(chunk.citations)
+        # Late status or suggestion frames can have no answer of their own.
+        if answer is None or chunk.text or chunk.images or chunk.videos or chunk.media:
+            answer = chunk
+    if answer is None:
+        raise RuntimeError("Gemini returned no answer.")
+    return answer, citations
+
+
 async def _send_and_await_first_chunk(
     session: ChatSession,
     text: str,
@@ -1490,6 +1555,8 @@ def _create_real_streaming_response(
         has_started = False
         last_output: ModelOutput | None = None
         suppressor = StreamingOutputFilter()
+        citations = CitationIndex()
+        visible_parts: list[str] = []
 
         media_tasks = []
         seen_media_urls = set()
@@ -1532,6 +1599,8 @@ def _create_real_streaming_response(
 
                 async for chunk in generator:
                     last_output = chunk
+                    if not structured_requirement:
+                        citations.update(chunk.citations)
                     if not has_started:
                         yield make_chunk(
                             {"delta": {"role": "assistant", "content": ""}, "finish_reason": None}
@@ -1549,6 +1618,7 @@ def _create_real_streaming_response(
                         if not structured_requirement and (
                             visible_delta := suppressor.process(text_delta)
                         ):
+                            visible_parts.append(visible_delta)
                             yield make_chunk(
                                 {"delta": {"content": visible_delta}, "finish_reason": None}
                             )
@@ -1567,7 +1637,8 @@ def _create_real_streaming_response(
             except Exception as e:
                 logger.error(f"Error during streaming: {e}")
                 await discard_media_tasks()
-                yield _sse_error(f"Streaming error occurred: {e}", "server_error")
+                payload = upstream_stream_error(e)
+                yield f"data: {msgspec.json.encode(payload).decode()}\n\ndata: [DONE]\n\n"
                 return
 
             if last_output is not None:
@@ -1591,11 +1662,13 @@ def _create_real_streaming_response(
                         if not structured_requirement and (
                             visible_drift := suppressor.process(drift)
                         ):
+                            visible_parts.append(visible_drift)
                             yield make_chunk(
                                 {"delta": {"content": visible_drift}, "finish_reason": None}
                             )
 
             if not structured_requirement and (remaining_text := suppressor.flush()):
+                visible_parts.append(remaining_text)
                 yield make_chunk({"delta": {"content": remaining_text}, "finish_reason": None})
 
             try:
@@ -1627,6 +1700,8 @@ def _create_real_streaming_response(
                 return
             if structured_requirement and visible_output:
                 yield make_chunk({"delta": {"content": visible_output}, "finish_reason": None})
+            elif annotations := citations.annotations("".join(visible_parts), chat=True):
+                yield make_chunk({"delta": {"annotations": annotations}, "finish_reason": None})
 
             seen_hashes = {}
             seen_media_hashes = {}
@@ -1803,6 +1878,14 @@ def _create_responses_real_streaming_response(
 
         def make_event(etype: str, data: dict) -> str:
             nonlocal seq
+            if etype == "error":
+                # SDKs read flat fields; existing clients also use the nested error.
+                error = data["error"]
+                data.update(
+                    code=error.get("code") or error["type"],
+                    message=error["message"],
+                    param=error.get("param"),
+                )
             data["sequence_number"] = seq
             seq += 1
             return f"event: {etype}\ndata: {msgspec.json.encode(data).decode()}\n\n"
@@ -1833,6 +1916,7 @@ def _create_responses_real_streaming_response(
                         "model": model_name,
                         "status": "in_progress",
                         "metadata": request.metadata or {},
+                        "reasoning": dump_model(request.reasoning) if request.reasoning else None,
                         "input": None,
                         "tools": serialize_tools_for_response(request.tools),
                         "tool_choice": serialize_tool_choice_for_response(request.tool_choice),
@@ -1853,6 +1937,7 @@ def _create_responses_real_streaming_response(
                         "model": model_name,
                         "status": "in_progress",
                         "metadata": request.metadata or {},
+                        "reasoning": dump_model(request.reasoning) if request.reasoning else None,
                         "output": [],
                     },
                 },
@@ -1863,6 +1948,7 @@ def _create_responses_real_streaming_response(
             last_output: ModelOutput | None = None
 
             thought_item_id = f"rs_{uuid.uuid4().hex[:24]}"
+            collect_sources = not structured_requirement or _search_enabled(request)
             message_item_id = f"msg_{uuid.uuid4().hex[:24]}"
 
             thought_open, message_open = False, False
@@ -1870,6 +1956,8 @@ def _create_responses_real_streaming_response(
             thought_index = 0
             message_index = 0
             suppressor = StreamingOutputFilter()
+            citations = CitationIndex()
+            visible_parts: list[str] = []
 
             try:
                 if hasattr(resp_or_stream, "__aiter__"):
@@ -1883,6 +1971,8 @@ def _create_responses_real_streaming_response(
 
                 async for chunk in generator:
                     last_output = chunk
+                    if collect_sources:
+                        citations.update(chunk.citations)
 
                     if chunk.thoughts_delta:
                         if not thought_open:
@@ -2012,6 +2102,7 @@ def _create_responses_real_streaming_response(
                                 message_open = True
 
                             if visible := suppressor.process(chunk.text_delta):
+                                visible_parts.append(visible)
                                 yield make_event(
                                     "response.output_text.delta",
                                     {
@@ -2045,7 +2136,7 @@ def _create_responses_real_streaming_response(
                     {
                         **base_event,
                         "type": "error",
-                        "error": {"message": f"Streaming error occurred: {e}"},
+                        **upstream_stream_error(e),
                     },
                 )
                 return
@@ -2109,6 +2200,7 @@ def _create_responses_real_streaming_response(
                         drift = l_text[c_len:]
                         full_text = l_text
                         if not structured_requirement and (visible := suppressor.process(drift)):
+                            visible_parts.append(visible)
                             if not message_open:
                                 message_index = next_output_index
                                 next_output_index += 1
@@ -2159,6 +2251,7 @@ def _create_responses_real_streaming_response(
 
             remaining = "" if structured_requirement else suppressor.flush()
             if remaining and message_open:
+                visible_parts.append(remaining)
                 yield make_event(
                     "response.output_text.delta",
                     {
@@ -2253,6 +2346,12 @@ def _create_responses_real_streaming_response(
                 )
                 return
 
+            # Streaming filters can retain whitespace that process_llm_output strips.
+            # Citation offsets must address the exact concatenation of published deltas.
+            streamed_text = "".join(visible_parts)
+            annotations = [] if structured_requirement else citations.annotations(streamed_text)
+            if annotations:
+                assistant_text = streamed_text
             if structured_requirement and assistant_text and not message_open:
                 message_index = next_output_index
                 next_output_index += 1
@@ -2515,11 +2614,13 @@ def _create_responses_real_streaming_response(
                                 storage_output += md_to_add
 
             final_response_contents: list[ResponseOutputContent] = []
+            search_call = _search_call(request, citations)
             if choice_error := _tool_choice_failure(
                 request.tool_choice,
                 detected_tool_calls,
                 has_images=bool(image_items),
                 has_image_tool=has_image_tool,
+                has_search_result=search_call is not None,
             ):
                 yield make_event(
                     "error",
@@ -2536,18 +2637,31 @@ def _create_responses_real_streaming_response(
                 )
                 return
             if message_open:
-                if assistant_text:
-                    final_response_contents = [
-                        ResponseOutputText(type="output_text", text=assistant_text)
-                    ]
-                else:
-                    final_response_contents = [ResponseOutputText(type="output_text", text="")]
+                part = ResponseOutputText(
+                    type="output_text", text=assistant_text, annotations=annotations
+                )
+                final_response_contents = [part]
+                for index, annotation in enumerate(annotations):
+                    yield make_event(
+                        "response.output_text.annotation.added",
+                        {
+                            **base_event,
+                            "type": "response.output_text.annotation.added",
+                            "item_id": message_item_id,
+                            "output_index": message_index,
+                            "content_index": 0,
+                            "annotation_index": index,
+                            "annotation": annotation,
+                        },
+                    )
 
                 yield make_event(
                     "response.output_text.done",
                     {
                         **base_event,
                         "type": "response.output_text.done",
+                        "text": assistant_text,
+                        "logprobs": [],
                         "item_id": message_item_id,
                         "output_index": message_index,
                         "content_index": 0,
@@ -2561,9 +2675,7 @@ def _create_responses_real_streaming_response(
                         "item_id": message_item_id,
                         "output_index": message_index,
                         "content_index": 0,
-                        "part": dump_model(
-                            ResponseOutputText(type="output_text", text=assistant_text)
-                        ),
+                        "part": dump_model(part),
                     },
                 )
 
@@ -2614,6 +2726,28 @@ def _create_responses_real_streaming_response(
                     },
                 )
 
+            if search_call:
+                # The web client reports sources after generation, without a query trace.
+                item = dump_model(search_call)
+                index = next_output_index
+                yield make_event(
+                    "response.output_item.added",
+                    {
+                        "type": "response.output_item.added",
+                        "output_index": index,
+                        "item": {**item, "status": "in_progress"},
+                    },
+                )
+                for phase in ("in_progress", "searching", "completed"):
+                    event = f"response.web_search_call.{phase}"
+                    yield make_event(
+                        event, {"type": event, "output_index": index, "item_id": search_call.id}
+                    )
+                yield make_event(
+                    "response.output_item.done",
+                    {"type": "response.output_item.done", "output_index": index, "item": item},
+                )
+
             p_tok, c_tok, t_tok, r_tok = calculate_usage(
                 prepared if prepared is not None else messages,
                 storage_output,
@@ -2639,6 +2773,7 @@ def _create_responses_real_streaming_response(
                 full_thoughts,
                 message_item_id,
                 thought_item_id,
+                search_call=search_call,
             )
             _persist_conversation(
                 db,
@@ -2752,9 +2887,7 @@ async def create_chat_completion(
             session = client.start_chat(model=client.usable_model(resolved_model))
         except Exception as e:
             logger.error(f"Error in preparing conversation: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
-            ) from e
+            raise upstream_http_error(e, fallback=503) from e
         to_send = msgs
 
     try:
@@ -2763,7 +2896,7 @@ async def create_chat_completion(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.error(f"Error in preparing conversation: {exc}")
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise upstream_http_error(exc, fallback=503) from exc
 
     completion_id = f"chatcmpl-{uuid.uuid4()}"
     created_time = int(datetime.now(tz=UTC).timestamp())
@@ -2790,12 +2923,16 @@ async def create_chat_completion(
             prepared_messages=sent_prepared,
             stored_conversation=stored_conv,
             tmp_dir=tmp_dir,
-            stream=bool(request.stream),
+            stream=True,
             temporary=use_temporary,
+            thinking_level=request.reasoning_effort,
         )
+        citations = CitationIndex()
+        if not request.stream:
+            resp_or_stream, citations = await _collect_answer(resp_or_stream)
     except Exception as e:
         logger.error(f"Gemini API error: {e}")
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e)) from e
+        raise upstream_http_error(e) from e
 
     if request.stream:
         if isinstance(resp_or_stream, ModelOutput):
@@ -2929,6 +3066,7 @@ async def create_chat_completion(
             if md_parts:
                 media_markdown += f"\n\n{'\n\n'.join(md_parts)}"
 
+    annotations = [] if structured_requirement else citations.annotations(visible_output, chat=True)
     if image_markdown:
         visible_output += image_markdown
         storage_output += image_markdown
@@ -2955,6 +3093,7 @@ async def create_chat_completion(
         "tool_calls" if tool_calls else "stop",
         usage,
         thoughts,
+        annotations=annotations,
     )
     _persist_conversation(
         db,
@@ -2995,18 +3134,8 @@ async def create_response(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     extra_instr = [structured_requirement.instruction] if structured_requirement else []
 
-    standard_tools, image_tools = [], []
-    if request.tools:
-        for t in request.tools:
-            if isinstance(t, FunctionTool):
-                standard_tools.append(t)
-            elif isinstance(t, ImageGeneration):
-                image_tools.append(t)
-            elif isinstance(t, dict):
-                if t.get("type") == "function":
-                    standard_tools.append(FunctionTool.model_validate(t))
-                elif t.get("type") == "image_generation":
-                    image_tools.append(ImageGeneration.model_validate(t))
+    standard_tools = [t for t in request.tools or () if isinstance(t, FunctionTool)]
+    image_tools = [t for t in request.tools or () if isinstance(t, ImageGeneration)]
 
     if ignored_image_options := {
         name
@@ -3023,12 +3152,17 @@ async def create_response(
         {tool.name for tool in standard_tools},
         bool(image_tools),
         request.tool_choice,
+        has_search_tool=any(isinstance(t, WebSearch) for t in request.tools or ()),
     ):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=choice_error)
 
-    image_tool, image_options = _responses_image_generation_options(
+    native_tool, image_options = _responses_image_generation_options(
         image_tools, request.tool_choice
     )
+    if _search_enabled(request):
+        native_tool = "search"
+    if isinstance(request.tool_choice, ToolChoiceTypes):
+        standard_tools = []
     preface = _convert_instructions_to_app_messages(request.instructions)
     conv_messages = [*preface, *base_messages] if preface else base_messages
     model_tool_choice = (
@@ -3048,7 +3182,7 @@ async def create_response(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     use_temporary = _use_temporary_chat_mode()
-    needs_account = _requires_upload(messages, use_temporary) or image_tool is not None
+    needs_account = _requires_upload(messages, use_temporary) or native_tool is not None
     session, client, remain, stored_conv = await _find_reusable_session(
         db, pool, resolved_model, messages, temporary=use_temporary, require_account=needs_account
     )
@@ -3076,9 +3210,7 @@ async def create_response(
             session = client.start_chat(model=client.usable_model(resolved_model))
         except Exception as e:
             logger.error(f"Error in preparing conversation: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
-            ) from e
+            raise upstream_http_error(e, fallback=503) from e
         to_send = messages
 
     try:
@@ -3087,7 +3219,7 @@ async def create_response(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.error(f"Error in preparing conversation: {exc}")
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise upstream_http_error(exc, fallback=503) from exc
 
     response_id = f"resp_{uuid.uuid4().hex}"
     created_time = int(datetime.now(tz=UTC).timestamp())
@@ -3114,14 +3246,18 @@ async def create_response(
             prepared_messages=sent_prepared,
             stored_conversation=stored_conv,
             tmp_dir=tmp_dir,
-            stream=bool(request.stream),
+            stream=True,
             temporary=use_temporary,
-            tool=image_tool,
+            thinking_level=request.reasoning.effort if request.reasoning else None,
+            tool=native_tool,
             image_options=image_options,
         )
+        citations = CitationIndex()
+        if not request.stream:
+            resp_or_stream, citations = await _collect_answer(resp_or_stream)
     except Exception as e:
         logger.error(f"Gemini API error: {e}")
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(e)) from e
+        raise upstream_http_error(e) from e
 
     if request.stream:
         if isinstance(resp_or_stream, ModelOutput):
@@ -3163,9 +3299,11 @@ async def create_response(
     except (StructuredOutputValidationError, ToolCallValidationError) as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     images = resp_or_stream.images or []
+    search_call = _search_call(request, citations)
     if choice_error := _tool_choice_failure(
         request.tool_choice,
         tool_calls,
+        has_search_result=search_call is not None,
         has_images=bool(images),
         has_image_tool=bool(image_tools),
     ):
@@ -3257,7 +3395,10 @@ async def create_response(
                 media_markdown += f"\n\n{'\n\n'.join(md_parts)}"
 
     if assistant_text:
-        contents.append(ResponseOutputText(type="output_text", text=assistant_text))
+        annotations = [] if structured_requirement else citations.annotations(assistant_text)
+        contents.append(
+            ResponseOutputText(type="output_text", text=assistant_text, annotations=annotations)
+        )
 
     image_markdown = ""
     for ic in img_calls:
@@ -3296,6 +3437,7 @@ async def create_response(
         request,
         structured_requirement,
         thoughts,
+        search_call=search_call,
     )
     _persist_conversation(
         db,

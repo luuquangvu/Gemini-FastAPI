@@ -154,6 +154,15 @@ class ChatCompletionChoice(BaseModel):
     logprobs: dict[str, Any] | None = Field(default=None)
 
 
+type ReasoningEffort = Literal["low", "medium", "high"]
+
+
+class ResponseReasoning(BaseModel):
+    """Reasoning depth supported by the web client."""
+
+    effort: ReasoningEffort | None = None
+
+
 class ChatCompletionRequest(BaseModel):
     """Request body for POST /v1/chat/completions."""
 
@@ -165,6 +174,7 @@ class ChatCompletionRequest(BaseModel):
     temperature: float | None = Field(default=1, ge=0, le=2)
     top_p: float | None = Field(default=1, ge=0, le=1)
     max_completion_tokens: int | None = Field(default=None)
+    reasoning_effort: ReasoningEffort | None = None
     tools: list[ChatCompletionFunctionTool] | None = Field(default=None)
     tool_choice: Literal["none", "auto", "required"] | ChatCompletionNamedToolChoice | None = Field(
         default=None
@@ -306,6 +316,10 @@ class FunctionTool(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _flatten_nested_function(cls, data: Any) -> Any:
+        if isinstance(data, ChatCompletionFunctionTool):
+            data = data.model_dump()
+        if isinstance(data, dict) and "name" in data and "type" not in data:
+            data = {**data, "type": "function"}
         if isinstance(data, dict) and "function" in data and isinstance(data["function"], dict):
             fn = data["function"]
             res = dict(data)
@@ -328,6 +342,29 @@ class ImageGeneration(BaseModel):
     size: str = Field(default="auto")
 
 
+class WebSearch(BaseModel):
+    """Search via Gemini's native web tool."""
+
+    # Never silently run an unrestricted search when the caller limits web access.
+    model_config = {"extra": "forbid"}
+    type: Literal["web_search"]
+
+
+class WebSearchAction(BaseModel):
+    """Gemini exposes citations but does not disclose its search queries."""
+
+    type: Literal["search"] = "search"
+
+
+class WebSearchCall(BaseModel):
+    """Search confirmed by web sources in the selected candidate."""
+
+    id: str
+    type: Literal["web_search_call"] = "web_search_call"
+    status: Literal["completed"] = "completed"
+    action: WebSearchAction = Field(default_factory=WebSearchAction)
+
+
 class ToolChoiceFunction(BaseModel):
     """Forces the model to call a specific named function (Responses API)."""
 
@@ -338,7 +375,7 @@ class ToolChoiceFunction(BaseModel):
 class ToolChoiceTypes(BaseModel):
     """Forces the model to use a specific built-in tool type."""
 
-    type: Literal["image_generation"]
+    type: Literal["image_generation", "web_search"]
 
 
 class ResponseUsage(BaseModel):
@@ -476,20 +513,20 @@ class ResponseCreateRequest(BaseModel):
             | ResponseFunctionToolCall
             | FunctionCallOutput
             | ImageGenerationCall
+            | WebSearchCall
         ]
     )
     instructions: str | None = Field(default=None)
     temperature: float | None = Field(default=1, ge=0, le=2)
     top_p: float | None = Field(default=1, ge=0, le=1)
     max_output_tokens: int | None = Field(default=None)
+    reasoning: ResponseReasoning | None = None
     stream: bool | None = Field(default=False)
     stream_options: dict[str, Any] | None = Field(default=None)
     tool_choice: (
         Literal["none", "auto", "required"] | ToolChoiceFunction | ToolChoiceTypes | None
     ) = Field(default=None)
-    tools: list[FunctionTool | ChatCompletionFunctionTool | ImageGeneration] | None = Field(
-        default=None
-    )
+    tools: list[FunctionTool | ImageGeneration | WebSearch] | None = None
     store: bool | None = Field(default=None)
     prompt_cache_key: str | None = Field(default=None)
     text: ResponseTextConfig | None = Field(default=None)
@@ -546,6 +583,7 @@ class ResponseCreateResponse(BaseModel):
         | ResponseOutputMessage
         | ResponseFunctionToolCall
         | ImageGenerationCall
+        | WebSearchCall
     ]
     status: Literal["completed", "failed", "in_progress", "cancelled", "queued", "incomplete"] = (
         Field(default="completed")
@@ -558,6 +596,7 @@ class ResponseCreateResponse(BaseModel):
         | None
     ) = Field(default=None)
     tools: list[dict[str, Any]] = Field(default_factory=list)
+    reasoning: ResponseReasoning | None = None
     usage: ResponseUsage | None = Field(default=None)
     error: dict[str, Any] | None = Field(default=None)
     metadata: dict[str, Any] = Field(default_factory=dict)

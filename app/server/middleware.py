@@ -2,8 +2,10 @@
 
 import hashlib
 import hmac
+import math
 import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from gemini_webapi import exceptions as upstream
 from loguru import logger
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -175,7 +178,75 @@ _GRPC_STATUS = {
     413: "RESOURCE_EXHAUSTED",
     429: "RESOURCE_EXHAUSTED",
     503: "UNAVAILABLE",
+    504: "DEADLINE_EXCEEDED",
 }
+
+
+def _retry_seconds(reset: object) -> int | None:
+    if isinstance(reset, str):
+        try:
+            reset = datetime.fromisoformat(reset)
+        except ValueError:
+            return None
+    if not isinstance(reset, datetime) or reset.tzinfo is None:
+        return None
+    seconds = (reset - datetime.now(UTC)).total_seconds()
+    return math.ceil(seconds) if seconds > 0 else None
+
+
+def upstream_http_error(exc: Exception, *, fallback: int = 502) -> HTTPException:
+    """Map failures from Gemini Web without treating its credentials as the caller's."""
+    headers = None
+    message = str(exc)
+    if isinstance(exc, upstream.UsageLimitExceededError):
+        code = 429
+        if delay := _retry_seconds(exc.reset_time):
+            headers = {"Retry-After": str(delay)}
+    elif isinstance(exc, upstream.TemporarilyBlockedError):
+        code = 429
+    elif isinstance(exc, (upstream.TimeoutError, TimeoutError)):
+        code = 504
+    elif isinstance(exc, upstream.AuthError):
+        code = 503
+        message = "Gemini upstream authentication failed."
+    elif isinstance(exc, upstream.ModelInvalidError):
+        code = 502
+    elif isinstance(exc, upstream.APIError) and exc.status_code in (429, 503, 504):
+        code = exc.status_code
+        delay_header = (getattr(exc.response, "headers", None) or {}).get("Retry-After")
+        if (
+            isinstance(delay_header, str)
+            and len(delay_header) <= 10
+            and delay_header.isascii()
+            and delay_header.isdecimal()
+        ):
+            headers = {"Retry-After": delay_header}
+    else:
+        code = fallback
+    return HTTPException(code, detail=message or "Gemini request failed.", headers=headers)
+
+
+def _openai_error_body(status_code: int, message: str) -> dict[str, Any]:
+    error_type = _OPENAI_ERROR_TYPES.get(
+        status_code, "invalid_request_error" if status_code < 500 else "server_error"
+    )
+    code = "rate_limit_exceeded" if status_code == 429 else None
+    return {"error": {"message": message, "type": error_type, "param": None, "code": code}}
+
+
+def upstream_stream_error(exc: Exception, *, google: bool = False) -> dict[str, Any]:
+    """Carry retry timing in the event once HTTP headers have been sent."""
+    error = upstream_http_error(exc)
+    render = google_error_body if google else _openai_error_body
+    body = render(error.status_code, error.detail)
+    if error.headers and (delay := error.headers.get("Retry-After")):
+        if google:
+            body["error"]["details"] = [
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": f"{delay}s"}
+            ]
+        else:
+            body["error"]["retry_after"] = int(delay)
+    return body
 
 
 def google_error_body(status_code: int, message: str) -> dict[str, Any]:
@@ -204,11 +275,7 @@ def error_response(
             status_code=status_code, content=google_error_body(status_code, message)
         )
 
-    error_type = _OPENAI_ERROR_TYPES.get(
-        status_code, "invalid_request_error" if status_code < 500 else "server_error"
-    )
-    body = {"error": {"message": message, "type": error_type, "param": None, "code": None}}
-    return JSONResponse(status_code=status_code, content=body)
+    return JSONResponse(status_code=status_code, content=_openai_error_body(status_code, message))
 
 
 def add_exception_handlers(app: FastAPI) -> None:
